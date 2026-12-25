@@ -46,7 +46,7 @@
     "test:integration": "node --test test/integration/*.test.mjs",
     "test:e2e": "node --test test/e2e/*.test.mjs",
     "test": "npm run build && npm run test:unit && npm run test:integration && npm run test:e2e",
-    "prepublishOnly": "npm run typecheck && npm run build && npm run test:unit && npm run test:integration"
+    "prepublishOnly": "npm run typecheck && npm run build && npm run test:unit && npm run test:integration && node --test --test-force-exit --test-timeout=25000 test/e2e/*.test.mjs"
   },
   "keywords": [
     "mcp",
