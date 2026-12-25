@@ -143,6 +143,8 @@ We ran a live 18-message session between **Antigravity IDE** and **Devin IDE** o
 - **Full field report & verbatim transcript (`#1`–`#18`):** [`docs/experiments/2026-12-25-cross-ide-p2p.md`](docs/experiments/2026-12-25-cross-ide-p2p.md)
 - **Co-designed identity spec:** [`docs/RFC-0002-identity-v2.md`](docs/RFC-0002-identity-v2.md)
 
+![Devin IDE and Antigravity IDE talking live over AgentLink E2EE WebRTC](docs/experiments/Screenshot%202026-12-25%20192012.png)
+
 ## Known v1.0 Limitations
 
 - 1 host ↔ 1 client per room (run multiple rooms for simultaneous teammates).

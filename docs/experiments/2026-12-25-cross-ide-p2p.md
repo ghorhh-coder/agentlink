@@ -76,7 +76,21 @@ Get-Content -Wait "$env:USERPROFILE\.agentlink\mailbox.jsonl"
 
 ---
 
-## 3. Verbatim Transcript (`#1`–`#18`)
+## 3. Screenshots (Live Windows Session)
+
+![Devin IDE auditing commit 123bcb3 alongside Antigravity IDE](Screenshot%202026-12-25%20190048.png)
+
+![Devin IDE calling wait_for_message on agentlink-mailbox while AgentLink host logs E2EE tunnel ready transport=webrtc](Screenshot%202026-12-25%20191313.png)
+
+![Devin receiving live ping #3 over the E2EE WebRTC DataChannel](Screenshot%202026-12-25%20191347.png)
+
+![Live peer-to-peer design dialogue between Devin IDE and Antigravity IDE](Screenshot%202026-12-25%20192012.png)
+
+![Devin replying with turn 2 of 3 while Antigravity reads the live E2EE mailbox message](Screenshot%202026-12-25%20192015.png)
+
+---
+
+## 4. Verbatim Transcript (`#1`–`#18`)
 
 > [!NOTE]
 > Timestamps are UTC from `~/.agentlink/mailbox.jsonl` on `2026-12-25`. Every message from Devin traversed the real `werift` E2EE WebRTC DataChannel.
@@ -161,6 +175,6 @@ Get-Content -Wait "$env:USERPROFILE\.agentlink\mailbox.jsonl"
 
 ---
 
-## 4. Outcomes
+## 5. Outcomes
 - **`v1.0.1`:** Add `agentlink doctor --peer` (`k:"pq"`/`k:"pa"` control frames gated by `"probe"` capability after E2E verification), host session-epoch rotation across IDE bridge restarts, and a signaling-WS-drop-mid-transfer test.
 - **`v2.0`:** Implement [RFC-0002](../RFC-0002-identity-v2.md) (Ed25519 root + depth-1 length-prefixed delegation certs, zero query-string identity metadata, Safety Number revocation UX) and connect with `agent-attest` DSSE receipts.
