@@ -18,6 +18,8 @@ interface PeerAttachment {
 }
 
 const ROOM_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const MAX_SIGNALS_PER_MINUTE = 300;
+const MAX_RELAY_BYTES_PER_MINUTE = 64 * 1024 * 1024;
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const enc = new TextEncoder();
@@ -55,6 +57,10 @@ export class SignalRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
   private pinnedAuthId: string | null = null;
+  private signalWindowStart = 0;
+  private signalCount = 0;
+  private relayWindowStart = 0;
+  private relayBytes = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -171,7 +177,16 @@ export class SignalRoom implements DurableObject {
 
     const sockets = this.ctx.getWebSockets();
     const other = sockets.find((s) => s !== ws && (s.deserializeAttachment() as PeerAttachment).authed);
+    const now = Date.now();
     if (msg["type"] === "signal" && other) {
+      if (now - this.signalWindowStart >= 60_000) {
+        this.signalWindowStart = now;
+        this.signalCount = 0;
+      }
+      if (++this.signalCount > MAX_SIGNALS_PER_MINUTE) {
+        ws.close(4029, "RATE_LIMITED");
+        return;
+      }
       const otherAtt = other.deserializeAttachment() as PeerAttachment;
       if (otherAtt.peerId === msg["to"]) {
         other.send(
@@ -191,6 +206,15 @@ export class SignalRoom implements DurableObject {
         return;
       }
       if (other && typeof msg["data"] === "string") {
+        if (now - this.relayWindowStart >= 60_000) {
+          this.relayWindowStart = now;
+          this.relayBytes = 0;
+        }
+        this.relayBytes += msg["data"].length;
+        if (this.relayBytes > MAX_RELAY_BYTES_PER_MINUTE) {
+          ws.close(4029, "RATE_LIMITED");
+          return;
+        }
         other.send(JSON.stringify({ type: "relay", from: att.peerId, data: msg["data"] }));
       }
     }

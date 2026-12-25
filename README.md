@@ -144,7 +144,7 @@ const { tools } = await client.listTools();
 
 ## Verification
 
-Every commit is verified by CI across **Ubuntu and Windows**:
+Run locally on Linux, macOS, or Windows (requires Node `>= 22`):
 - `npm run typecheck` — strict TypeScript `7.1.2` (`NodeNext`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`)
 - `npm run test:unit` — O(n) NDJSON, 16 KiB chunking/CRC32/anti-DoS, HKDF, DTLS-swap MitM MAC, AES-256-GCM relay, policy, dedup, redaction, IDE config emitters
 - `npm run test:integration` — real `ws` + `node:http` CSWSH, auth timeout, wrong `authId`, role hijack, binary/relay-disabled

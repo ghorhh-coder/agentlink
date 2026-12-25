@@ -45,7 +45,8 @@
     "test:unit": "node --test test/unit/*.test.mjs",
     "test:integration": "node --test test/integration/*.test.mjs",
     "test:e2e": "node --test test/e2e/*.test.mjs",
-    "test": "npm run build && npm run test:unit && npm run test:integration && npm run test:e2e"
+    "test": "npm run build && npm run test:unit && npm run test:integration && npm run test:e2e",
+    "prepublishOnly": "npm run typecheck && npm run build && npm run test:unit && npm run test:integration"
   },
   "keywords": [
     "mcp",
