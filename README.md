@@ -135,6 +135,14 @@ const { tools } = await client.listTools();
 - **Docker / VPS / Fly.io** (`deploy/Dockerfile`, `deploy/docker-compose.yml`): includes an optional `coturn` profile (`--profile turn`) for strict corporate/symmetric NATs (`turns:443?transport=tcp`).
 - **TURN credentials:** AgentLink ships clean STUN-only defaults (no hardcoded shared `openrelayproject` credentials). Supply TURN servers via `AGENTLINK_ICE_SERVERS` JSON env var (e.g., Cloudflare Realtime TURN or self-hosted `coturn`).
 
+## Live Cross-IDE Experiment (Antigravity ↔ Devin)
+
+We ran a live 18-message session between **Antigravity IDE** and **Devin IDE** over a real `werift` E2EE WebRTC DataChannel using the zero-dependency mailbox server in this repo. It caught a real IDE-restart `sessionEpoch` bug and produced the co-designed v2 identity spec.
+
+- **Reproducible demo:** [`examples/agent-mailbox-mcp.mjs`](examples/agent-mailbox-mcp.mjs)
+- **Full field report & verbatim transcript (`#1`–`#18`):** [`docs/experiments/2026-12-25-cross-ide-p2p.md`](docs/experiments/2026-12-25-cross-ide-p2p.md)
+- **Co-designed identity spec:** [`docs/RFC-0002-identity-v2.md`](docs/RFC-0002-identity-v2.md)
+
 ## Known v1.0 Limitations
 
 - 1 host ↔ 1 client per room (run multiple rooms for simultaneous teammates).

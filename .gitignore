@@ -10,3 +10,4 @@ Thumbs.db
 *.tsbuildinfo
 .wrangler/
 .dev.vars
+.devin/mcp_config.local.json
