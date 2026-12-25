@@ -1,0 +1,35 @@
+services:
+  signal:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["node", "bin/agentlink.mjs", "signal", "--host", "0.0.0.0", "--port", "8787", "--enable-relay"]
+    ports:
+      - "8787:8787"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Optional coturn profile for strict corporate/symmetric NAT traversal (enable with --profile turn).
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    profiles: ["turn"]
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - --listening-port=3478
+      - --tls-listening-port=443
+      - --realm=${TURN_REALM:-turn.example.com}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?Set TURN_SECRET in environment}
+      - --fingerprint
+      - --lt-cred-mech
+      - --no-cli
+      - --no-multicast-peers
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255

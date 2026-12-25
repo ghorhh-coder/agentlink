@@ -1,0 +1,15 @@
+name = "agentlink-signal"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+ENABLE_RELAY = "true"
+ALLOWED_ORIGINS = ""
+
+[[durable_objects.bindings]]
+name = "SIGNAL_ROOM"
+class_name = "SignalRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalRoom"]

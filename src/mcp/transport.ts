@@ -1,0 +1,117 @@
+import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import type { IceServerConfig, LimitsConfig, TransportMode } from "../config.js";
+import { PeerConnector } from "../peer-connector.js";
+import type { PeerRole } from "../protocol/signal-types.js";
+
+export interface AgentLinkTransportOptions {
+  readonly signalUrl: string;
+  readonly roomId: string;
+  readonly roomSecret: Uint8Array;
+  readonly role: PeerRole;
+  readonly peerId?: string | undefined;
+  readonly mode?: TransportMode | undefined;
+  readonly iceServers?: readonly IceServerConfig[] | undefined;
+  readonly allowInsecureWs?: boolean | undefined;
+  readonly p2pTimeoutMs?: number | undefined;
+  readonly limits?: LimitsConfig | undefined;
+}
+
+/**
+ * Drop-in implementation of the official @modelcontextprotocol/sdk Transport interface.
+ * Works directly with MCP Client or Server instances over P2P WebRTC or E2EE relay fallback.
+ */
+export class AgentLinkTransport implements Transport {
+  private readonly opts: AgentLinkTransportOptions;
+  private connector: PeerConnector | null = null;
+  private started = false;
+  private closed = false;
+
+  public sessionId?: string | undefined;
+  public onclose?: (() => void) | undefined;
+  public onerror?: ((error: Error) => void) | undefined;
+  public onmessage?: ((message: JSONRPCMessage) => void) | undefined;
+
+  constructor(opts: AgentLinkTransportOptions) {
+    this.opts = opts;
+  }
+
+  public async start(): Promise<void> {
+    if (this.started) {
+      throw new Error("AgentLinkTransport already started.");
+    }
+    this.started = true;
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const connector = new PeerConnector({
+        signalUrl: this.opts.signalUrl,
+        roomId: this.opts.roomId,
+        roomSecret: this.opts.roomSecret,
+        role: this.opts.role,
+        peerId: this.opts.peerId,
+        mode: this.opts.mode,
+        iceServers: this.opts.iceServers,
+        allowInsecureWs: this.opts.allowInsecureWs,
+        p2pTimeoutMs: this.opts.p2pTimeoutMs,
+        limits: this.opts.limits,
+        onReady: () => {
+          this.sessionId = connector.sessionEpoch;
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        },
+        onMessage: (utf8JsonRpc) => {
+          try {
+            const parsed = JSON.parse(utf8JsonRpc) as JSONRPCMessage;
+            this.onmessage?.(parsed);
+          } catch (err) {
+            this.onerror?.(err instanceof Error ? err : new Error(String(err)));
+          }
+        },
+        onFatalError: (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          } else {
+            this.onerror?.(err);
+          }
+        },
+        onClose: () => {
+          if (!this.closed) {
+            this.closed = true;
+            this.onclose?.();
+          }
+        },
+      });
+      this.connector = connector;
+      void connector.start().catch((err: unknown) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (!settled) {
+          settled = true;
+          reject(error);
+        } else {
+          this.onerror?.(error);
+        }
+      });
+    });
+  }
+
+  public async send(message: JSONRPCMessage, _options?: TransportSendOptions): Promise<void> {
+    if (!this.connector || this.closed) {
+      throw new Error("AgentLinkTransport is not connected.");
+    }
+    const ok = this.connector.sendMessage(JSON.stringify(message));
+    if (!ok) {
+      throw new Error("Failed to queue message on AgentLinkTransport.");
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.connector?.close("transport_close");
+    this.connector = null;
+    this.onclose?.();
+  }
+}

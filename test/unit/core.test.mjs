@@ -1,0 +1,273 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { describe, it } from "node:test";
+import {
+  chunkJsonRpcMessage,
+  computeBindMac,
+  crc32Hex,
+  decryptRelayFrame,
+  deriveRoomKeys,
+  encodeNdjsonLine,
+  encryptRelayFrame,
+  extractDtlsFingerprints,
+  formatPairingUri,
+  generatePairing,
+  NdjsonDecoder,
+  parsePairingUri,
+  RequestDeduplicator,
+  sanitizeChildEnv,
+  ToolPolicy,
+  verifyBindMac,
+  WireReassembler,
+} from "../../dist/index.js";
+import { validateSignalUrl } from "../../dist/config.js";
+import { generateIdeConfig } from "../../dist/ide-configs.js";
+import { redactSecrets } from "../../dist/security/redact.js";
+
+describe("NDJSON O(n) Decoder", () => {
+  it("handles split multibyte UTF-8, CRLF, and empty lines", () => {
+    const dec = new NdjsonDecoder(1024);
+    const full = Buffer.from('{"a":"hello 🚀"}\r\n\n{"b":2}\n', "utf8");
+    const out = [];
+    for (let i = 0; i < full.byteLength; i += 3) {
+      out.push(...dec.push(full.subarray(i, Math.min(i + 3, full.byteLength))));
+    }
+    assert.deepEqual(out, ['{"a":"hello 🚀"}', '{"b":2}']);
+    assert.equal(dec.hasPending(), false);
+  });
+
+  it("handles 4 MiB single line without quadratic stall", () => {
+    const dec = new NdjsonDecoder(8 * 1024 * 1024);
+    const payload = `{"big":"${"x".repeat(4 * 1024 * 1024)}"}\n`;
+    const buf = Buffer.from(payload, "utf8");
+    const out = [];
+    for (let i = 0; i < buf.byteLength; i += 16384) {
+      out.push(...dec.push(buf.subarray(i, Math.min(i + 16384, buf.byteLength))));
+    }
+    assert.equal(out.length, 1);
+    assert.equal(out[0].length, payload.length - 1);
+  });
+
+  it("rejects oversized lines and resets state", () => {
+    const dec = new NdjsonDecoder(16);
+    assert.throws(() => dec.push(Buffer.from("x".repeat(20))), /maxMessageBytes/);
+    assert.equal(dec.hasPending(), false);
+    assert.deepEqual(dec.push(Buffer.from('{"ok":true}\n')), ['{"ok":true}']);
+  });
+
+  it("blocks CR/LF injection in encodeNdjsonLine", () => {
+    assert.throws(() => encodeNdjsonLine('{"a":1}\n{"b":2}'), /CR or LF/);
+    assert.equal(encodeNdjsonLine('{"a":1}'), '{"a":1}\n');
+  });
+});
+
+describe("Wire Framing & Anti-DoS Reassembler", () => {
+  it("round-trips opaque JSON containing constructor/prototype/__proto__ and BigInt-sized ints", () => {
+    const raw =
+      '{"jsonrpc":"2.0","id":9007199254740993123456,"result":{"constructor":"c","prototype":"p","__proto__":{"x":1},"blob":"' +
+      "A".repeat(260_000) +
+      '"}}';
+    const frames = chunkJsonRpcMessage(raw, "ep1", 7, 3, 16_384);
+    assert.ok(frames.length > 10);
+    for (const f of frames) {
+      assert.ok(JSON.stringify(f).length < 24_000, "each envelope must stay well below werift 65536 SCTP limit");
+    }
+
+    const re = new WireReassembler();
+    // Reverse order + duplicate chunk
+    const reversed = [...frames].reverse();
+    reversed.splice(2, 0, frames[0]);
+    let assembled = null;
+    for (const f of reversed) {
+      const res = re.push(f);
+      if (res) assembled = res;
+    }
+    assert.ok(assembled);
+    assert.equal(assembled.text, raw);
+    assert.equal(assembled.seq, 7);
+    assert.equal(assembled.ack, 3);
+    re.clear();
+  });
+
+  it("detects CRC32 corruption and enforces maxMessageBytes & concurrency caps", () => {
+    const frames = chunkJsonRpcMessage('{"x":"' + "z".repeat(40_000) + '"}', "ep1", 1, 0, 16_384);
+    const last = { ...frames[frames.length - 1], c: crc32Hex(Buffer.from("tampered")) };
+    const re = new WireReassembler({ maxMessageBytes: 100_000, maxConcurrentReassemblies: 2, reassemblyTimeoutMs: 5000 });
+    for (let i = 0; i < frames.length - 1; i++) re.push(frames[i]);
+    assert.throws(() => re.push(last), /CRC32/);
+
+    assert.throws(
+      () => re.push({ ...frames[0], l: 500_000 }),
+      /maxMessageBytes/,
+    );
+
+    const a = chunkJsonRpcMessage('{"a":"' + "1".repeat(20_000) + '"}', "ep1", 2, 0, 16_384);
+    const b = chunkJsonRpcMessage('{"b":"' + "2".repeat(20_000) + '"}', "ep1", 3, 0, 16_384);
+    const c = chunkJsonRpcMessage('{"c":"' + "3".repeat(20_000) + '"}', "ep1", 4, 0, 16_384);
+    re.push(a[0]);
+    re.push(b[0]);
+    assert.throws(() => re.push(c[0]), /concurrent/);
+    re.clear();
+  });
+});
+
+describe("HKDF Pairing, DTLS Bind MAC, and Relay AES-256-GCM", () => {
+  it("derives domain-separated keys and parses pairing URIs", () => {
+    const bundle = generatePairing("wss://signal.example.com/ws", "auto");
+    const uri = formatPairingUri(bundle);
+    const parsed = parsePairingUri(uri);
+    assert.equal(parsed.roomId, bundle.roomId);
+    assert.equal(parsed.signalUrl, bundle.signalUrl);
+    assert.equal(parsed.mode, "auto");
+    assert.ok(parsed.roomSecret.equals(bundle.roomSecret));
+
+    const keys = deriveRoomKeys(bundle.roomId, bundle.roomSecret);
+    assert.equal(keys.signalAuthKey.equals(keys.e2eeKey), false);
+    assert.equal(keys.e2eeKey.equals(keys.bindMacKey), false);
+    assert.equal(keys.signalAuthKey.equals(keys.bindMacKey), false);
+  });
+
+  it("rejects DTLS fingerprint swap (MitM) in verifyBindMac", () => {
+    const keys = deriveRoomKeys("room_12345678", randomBytes(32));
+    const fpH = extractDtlsFingerprints("v=0\r\na=fingerprint:sha-256 AA:BB:CC\r\n");
+    const fpB = extractDtlsFingerprints("v=0\r\na=fingerprint:sha-256 11:22:33\r\n");
+    const transcript = {
+      roomId: "room_12345678",
+      transportKind: "webrtc",
+      signerRole: "host",
+      peerRole: "client",
+      signerEpoch: "epH",
+      peerEpoch: "epB",
+      signerNonce: "nH",
+      peerNonce: "nB",
+      signerFingerprint: fpH,
+      peerFingerprint: fpB,
+    };
+    const mac = computeBindMac(keys.bindMacKey, transcript);
+    assert.equal(verifyBindMac(keys.bindMacKey, transcript, mac), true);
+    assert.equal(
+      verifyBindMac(keys.bindMacKey, { ...transcript, peerFingerprint: "sha-256 ff:ee:dd" }, mac),
+      false,
+    );
+    const otherKeys = deriveRoomKeys("room_12345678", randomBytes(32));
+    assert.equal(verifyBindMac(otherKeys.bindMacKey, transcript, mac), false);
+  });
+
+  it("encrypts/decrypts relay frames and rejects tamper/wrong direction", () => {
+    const keys = deriveRoomKeys("room_12345678", randomBytes(32));
+    const enc = encryptRelayFrame(keys.e2eeKey, "room_12345678", "h2c", 42n, '{"secret":"ok"}');
+    assert.equal(enc.includes("secret"), false);
+    const dec = decryptRelayFrame(keys.e2eeKey, "room_12345678", "h2c", enc);
+    assert.equal(dec.seq, 42n);
+    assert.equal(dec.plaintext, '{"secret":"ok"}');
+    assert.throws(() => decryptRelayFrame(keys.e2eeKey, "room_12345678", "c2h", enc));
+    const tampered = Buffer.from(enc, "base64url");
+    tampered[tampered.byteLength - 1] ^= 0xff;
+    assert.throws(() =>
+      decryptRelayFrame(keys.e2eeKey, "room_12345678", "h2c", tampered.toString("base64url")),
+    );
+  });
+});
+
+describe("Policy, Dedup, URL Guards, Redaction, IDE Emitters", () => {
+  it("enforces read-only, allowlist, and denylist on tools/list and tools/call", () => {
+    const p = new ToolPolicy({ readOnly: true, denyTools: ["secret_read"] });
+    assert.equal(p.evaluate("list_files").allowed, true);
+    assert.equal(p.evaluate("delete_file").allowed, false);
+    assert.equal(p.evaluate("secret_read").allowed, false);
+
+    const listResp = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { tools: [{ name: "list_files" }, { name: "delete_file" }, { name: "secret_read" }] },
+    });
+    const filtered = JSON.parse(p.filterToolsListResponse(listResp));
+    assert.deepEqual(filtered.result.tools.map((t) => t.name), ["list_files"]);
+
+    const allowOnly = new ToolPolicy({ allowTools: ["safe_query"] });
+    assert.equal(allowOnly.evaluate("safe_query").allowed, true);
+    assert.equal(allowOnly.evaluate("read_anything_else").allowed, false);
+  });
+
+  it("strips AgentLink and sensitive env vars unless allowlisted", () => {
+    const clean = sanitizeChildEnv(
+      {
+        PATH: "/usr/bin",
+        AGENTLINK_KEY: "supersecret",
+        GITHUB_TOKEN: "ghp_secret",
+        DATABASE_URL: "postgres://...",
+        KEEP_ME: "yes",
+      },
+      ["DATABASE_URL"],
+    );
+    assert.equal(clean.PATH, "/usr/bin");
+    assert.equal(clean.AGENTLINK_KEY, undefined);
+    assert.equal(clean.GITHUB_TOKEN, undefined);
+    assert.equal(clean.DATABASE_URL, "postgres://...");
+    assert.equal(clean.KEEP_ME, "yes");
+  });
+
+  it("deduplicates in-flight and completed requests per epoch", () => {
+    const dedup = new RequestDeduplicator();
+    assert.deepEqual(dedup.checkOrMarkInFlight("e1", 1), { status: "new" });
+    assert.deepEqual(dedup.checkOrMarkInFlight("e1", 1), { status: "in-flight" });
+    dedup.recordCompleted("e1", 1, '{"ok":true}');
+    assert.deepEqual(dedup.checkOrMarkInFlight("e1", 1), { status: "completed", response: '{"ok":true}' });
+    assert.deepEqual(dedup.checkOrMarkInFlight("e2", 1), { status: "new" });
+  });
+
+  it("blocks plaintext non-loopback ws:// and redacts secrets", () => {
+    assert.doesNotThrow(() => validateSignalUrl("wss://sig.example.com/ws"));
+    assert.doesNotThrow(() => validateSignalUrl("ws://127.0.0.1:8787/ws"));
+    assert.throws(() => validateSignalUrl("ws://evil.example.com:8787/ws"), /plaintext/);
+    assert.throws(() => validateSignalUrl("http://127.0.0.1:8787/ws"), /Unsupported/);
+
+    assert.equal(
+      redactSecrets("agentlink://v1/room123456?s=wss://x/ws#SECRETVALUE Bearer abcdef123456"),
+      "agentlink://v1/room123456?s=wss://x/ws#[REDACTED] Bearer [REDACTED]",
+    );
+  });
+
+  it("emits accurate IDE-specific config formats", () => {
+    const ag = JSON.parse(
+      generateIdeConfig({
+        target: "antigravity",
+        name: "my-db",
+        signalUrl: "wss://sig.example.com/ws",
+        roomId: "room12345678",
+      }).snippet,
+    );
+    assert.equal("type" in ag.mcpServers["my-db"], false);
+
+    const vs = JSON.parse(
+      generateIdeConfig({
+        target: "vscode",
+        name: "my-db",
+        signalUrl: "wss://sig.example.com/ws",
+        roomId: "room12345678",
+      }).snippet,
+    );
+    assert.equal(vs.servers["my-db"].type, "stdio");
+
+    const zed = JSON.parse(
+      generateIdeConfig({
+        target: "zed",
+        name: "my-db",
+        signalUrl: "wss://sig.example.com/ws",
+        roomId: "room12345678",
+      }).snippet,
+    );
+    assert.ok(zed.context_servers["my-db"].command.path);
+
+    const codex = generateIdeConfig({
+      target: "codex",
+      name: "my-db",
+      signalUrl: "wss://sig.example.com/ws",
+      roomId: "room12345678",
+      windows: true,
+    });
+    assert.equal(codex.format, "toml");
+    assert.ok(codex.snippet.includes("[mcp_servers.my-db]"));
+    assert.ok(codex.snippet.includes('command = "cmd.exe"'));
+  });
+});

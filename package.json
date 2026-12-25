@@ -1,0 +1,71 @@
+{
+  "name": "@agentlink/mcp",
+  "version": "1.0.0",
+  "description": "Drop-in zero-trust E2EE WebRTC transport and stdio bridge for Model Context Protocol (MCP) servers.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "ghorhh-coder",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ghorhh-coder/agentlink.git"
+  },
+  "homepage": "https://github.com/ghorhh-coder/agentlink#readme",
+  "bugs": {
+    "url": "https://github.com/ghorhh-coder/agentlink/issues"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agentlink": "./bin/agentlink.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./signal": {
+      "types": "./dist/signaling/server.d.ts",
+      "import": "./dist/signaling/server.js"
+    }
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\"",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run clean && tsc",
+    "test:unit": "node --test test/unit/*.test.mjs",
+    "test:integration": "node --test test/integration/*.test.mjs",
+    "test:e2e": "node --test test/e2e/*.test.mjs",
+    "test": "npm run build && npm run test:unit && npm run test:integration && npm run test:e2e"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "webrtc",
+    "p2p",
+    "e2ee",
+    "nat-traversal",
+    "realsafe",
+    "stdio-bridge"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@realsafe/sdk": "^0.2.1",
+    "werift": "^0.29.4",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
+  }
+}
