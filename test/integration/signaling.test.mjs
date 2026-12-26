@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { createConnection } from "node:net";
 import { after, before, describe, it } from "node:test";
 import WebSocket from "ws";
 import { computeSignalAuthMac } from "../../dist/security/pairing.js";
@@ -169,5 +170,33 @@ describe("Signaling Server Security & Protocol", () => {
     const binErr = await bin.nextMessage();
     assert.equal(binErr.code, "INVALID_FRAME");
     await bin.waitClose();
+  });
+
+  it("returns 400 on malformed Host header for HTTP and WS upgrade", async () => {
+    const rawHttp = (req) =>
+      new Promise((resolve, reject) => {
+        const sock = createConnection({ host: "127.0.0.1", port: server.port }, () => {
+          sock.write(req);
+        });
+        let data = "";
+        sock.on("data", (chunk) => {
+          data += chunk.toString("utf8");
+        });
+        sock.once("end", () => resolve(data));
+        sock.once("close", () => resolve(data));
+        sock.once("error", reject);
+      });
+
+    const httpResp = await rawHttp("GET /healthz HTTP/1.1\r\nHost: bad:host:999\r\nConnection: close\r\n\r\n");
+    assert.match(httpResp, /^HTTP\/1\.1 400 /);
+
+    const wsResp = await rawHttp(
+      "GET /ws HTTP/1.1\r\nHost: bad:host:999\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    );
+    assert.match(wsResp, /^HTTP\/1\.1 400 /);
+
+    // Server stays healthy after malformed Host requests.
+    const health = await fetch(`http://127.0.0.1:${server.port}/healthz`);
+    assert.equal(health.status, 200);
   });
 });

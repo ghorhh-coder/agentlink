@@ -89,6 +89,7 @@ export function isWireFrame(input: unknown): input is WireFrame {
         isNonNegInt(o["l"], Number.MAX_SAFE_INTEGER) &&
         typeof o["c"] === "string" &&
         o["c"].length <= 16 &&
+        (o["n"] !== (o["t"] as number) - 1 || o["c"].length > 0) &&
         typeof o["d"] === "string" &&
         o["d"].length <= 32_768
       );
@@ -196,8 +197,8 @@ export class WireReassembler {
       if (chunkBytes.byteLength !== frame.l) {
         throw new Error("Single-chunk message byte length mismatch.");
       }
-      if (frame.c && crc32Hex(chunkBytes) !== frame.c) {
-        throw new Error("CRC32 integrity check failed on single-chunk message.");
+      if (!frame.c || crc32Hex(chunkBytes) !== frame.c) {
+        throw new Error("Missing or invalid CRC32 integrity check on single-chunk message.");
       }
       return {
         epoch: frame.e,
@@ -256,8 +257,8 @@ export class WireReassembler {
       throw new Error("Reassembled message byte length mismatch.");
     }
     const merged = Buffer.concat(entry.chunks as Buffer[], entry.totalBytes);
-    if (entry.expectedCrc && crc32Hex(merged) !== entry.expectedCrc) {
-      throw new Error("CRC32 integrity check failed on multi-chunk message.");
+    if (!entry.expectedCrc || crc32Hex(merged) !== entry.expectedCrc) {
+      throw new Error("Missing or invalid CRC32 integrity check on multi-chunk message.");
     }
     return {
       epoch: frame.e,

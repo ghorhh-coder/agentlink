@@ -144,9 +144,14 @@ describe("AgentLink End-to-End (Real werift P2P + Blind E2EE Relay + CLI)", () =
       assert.equal(echo.msg.result.meta.prototype, "ok");
       assert.ok(echo.raw.includes("9007199254740993123456"), "raw > MAX_SAFE_INTEGER preserved verbatim");
 
-      // Fail-fast on child crash
+      // Fail-fast on child crash — and completed requests must NOT emit spurious -32000 errors.
       const crashed = await rpc.call("tools/call", { name: "crash_now", arguments: {} });
       assert.equal(crashed.msg.error.code, -32000);
+      await new Promise((r) => setTimeout(r, 120));
+      const crashErrors = outLines
+        .map((l) => JSON.parse(l))
+        .filter((m) => m.error?.code === -32000);
+      assert.equal(crashErrors.length, 1, "only the in-flight crash_now call should emit -32000");
     } finally {
       if (prevKey === undefined) delete process.env.AGENTLINK_KEY;
       else process.env.AGENTLINK_KEY = prevKey;
@@ -351,6 +356,37 @@ describe("AgentLink End-to-End (Real werift P2P + Blind E2EE Relay + CLI)", () =
     } finally {
       cli.stdin.end();
       await new Promise((r) => cli.once("exit", r));
+      await host.close();
+    }
+  });
+
+  it("exits non-zero from CLI bridge on fatal E2E auth failure", async () => {
+    const roomId = `room_cli_bad_${randomBytes(6).toString("hex")}`;
+    const goodSecret = randomBytes(32);
+    const badSecret = randomBytes(32);
+
+    const host = await runHost({
+      signalUrl: server.url,
+      roomId,
+      roomSecret: goodSecret,
+      command: process.execPath,
+      args: [DEMO_SERVER],
+      mode: "relay",
+    });
+
+    const cli = spawn(
+      process.execPath,
+      [CLI_BIN, "bridge", "--signal", server.url, "--room", roomId, "--mode", "relay"],
+      {
+        env: { ...process.env, AGENTLINK_KEY: badSecret.toString("base64url") },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    try {
+      const code = await new Promise((resolve) => cli.once("exit", resolve));
+      assert.equal(code, 1);
+    } finally {
       await host.close();
     }
   });

@@ -235,8 +235,14 @@ export async function runCli(argv: string[]): Promise<number> {
           allowInsecureWs,
           p2pTimeoutMs,
         });
+        let readyError: unknown = null;
+        const readyWatch = bridge.waitUntilReady().catch((err: unknown) => {
+          readyError = err;
+        });
         installSignalShutdown(() => bridge.close());
         await bridge.waitForClose();
+        await Promise.race([readyWatch, Promise.resolve()]);
+        if (readyError) throw readyError;
         return 0;
       }
 
@@ -262,8 +268,14 @@ export async function runCli(argv: string[]): Promise<number> {
           denyTools: getList(map, "deny-tools"),
         },
       });
+      let readyError: unknown = null;
+      const readyWatch = host.waitUntilReady().catch((err: unknown) => {
+        readyError = err;
+      });
       installSignalShutdown(() => host.close());
       await host.waitForClose();
+      await Promise.race([readyWatch, Promise.resolve()]);
+      if (readyError) throw readyError;
       return 0;
     }
 

@@ -76,7 +76,8 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
   const limits = opts.limits ?? DEFAULT_LIMITS;
   const policy = new ToolPolicy(opts.policy);
   const dedup = new RequestDeduplicator();
-  const toolsListRequestIds = new Set<string>();
+  const inFlightRequests = new Map<string, { epoch: string; isToolsList: boolean }>();
+  const requestKey = (id: string | number): string => `${typeof id}:${String(id)}`;
   let child: ManagedStdioProcess | null = null;
   let closed = false;
 
@@ -121,7 +122,7 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
     shutdownPromise = (async () => {
       connector.close("host_shutdown");
       dedup.clear();
-      toolsListRequestIds.clear();
+      inFlightRequests.clear();
       if (child) {
         await child.killTree(limits.shutdownTimeoutMs);
         child = null;
@@ -172,9 +173,10 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
           log("debug", "host", "Suppressed duplicate in-flight request", { id: meta.id });
           return;
         }
-        if (meta.method === "tools/list") {
-          toolsListRequestIds.add(`${typeof meta.id}:${String(meta.id)}`);
-        }
+        inFlightRequests.set(requestKey(meta.id), {
+          epoch,
+          isToolsList: meta.method === "tools/list",
+        });
         emitAudit("inbound", "request", meta, bytes, "allow");
       } else {
         emitAudit("inbound", "notification", meta, bytes, "allow");
@@ -182,6 +184,7 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
 
       const ok = child.writeLine(utf8JsonRpc);
       if (!ok && meta.isRequest && (typeof meta.id === "string" || typeof meta.id === "number")) {
+        inFlightRequests.delete(requestKey(meta.id));
         dedup.clearInFlight(epoch, meta.id);
         connector.sendMessage(makeErrorResponse(meta.id, -32000, "Host MCP process is unavailable."));
       }
@@ -210,12 +213,17 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
       const meta = inspectJsonRpc(line);
       let outbound = line;
       if (meta.isResponse && (typeof meta.id === "string" || typeof meta.id === "number")) {
-        const listKey = `${typeof meta.id}:${String(meta.id)}`;
-        if (toolsListRequestIds.delete(listKey)) {
+        const key = requestKey(meta.id);
+        const tracked = inFlightRequests.get(key);
+        inFlightRequests.delete(key);
+        if (tracked?.isToolsList) {
           const filtered = policy.filterToolsListResponse(line);
           if (filtered !== null) outbound = filtered;
         }
-        dedup.recordCompleted(connector.sessionEpoch, meta.id, outbound);
+        // Complete under the originating peer epoch so dedup matches checkOrMarkInFlight.
+        if (tracked) {
+          dedup.recordCompleted(tracked.epoch, meta.id, outbound);
+        }
       }
       emitAudit("outbound", meta.isResponse ? "response" : "notification", meta, Buffer.byteLength(outbound, "utf8"), "allow");
       connector.sendMessage(outbound);

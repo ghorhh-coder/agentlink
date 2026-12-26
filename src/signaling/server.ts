@@ -106,7 +106,14 @@ export async function createSignalServer(opts: SignalServerOptions = {}): Promis
   let totalAuthed = 0;
 
   const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain" });
+      res.end("Bad Request");
+      return;
+    }
     if (req.method === "GET" && (reqUrl.pathname === "/healthz" || reqUrl.pathname === "/readyz")) {
       const body = JSON.stringify({
         ok: true,
@@ -152,7 +159,14 @@ export async function createSignalServer(opts: SignalServerOptions = {}): Promis
   };
 
   httpServer.on("upgrade", (req, socket, head) => {
-    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     if (reqUrl.pathname !== path) {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
       socket.destroy();

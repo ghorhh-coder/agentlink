@@ -100,6 +100,9 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
     closePromise = (async () => {
       input.off("data", onData);
       input.off("end", onEnd);
+      if (typeof input.pause === "function") {
+        input.pause();
+      }
       if (emitErrors) {
         failPendingRequests(reason);
       } else {
@@ -175,7 +178,12 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
   input.on("data", onData);
   input.on("end", onEnd);
 
-  await connector.start();
+  try {
+    await connector.start();
+  } catch (err) {
+    await shutdown("start_failed", false);
+    throw err;
+  }
 
   return {
     waitUntilReady: () => readyPromise,

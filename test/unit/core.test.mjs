@@ -20,8 +20,9 @@ import {
   verifyBindMac,
   WireReassembler,
 } from "../../dist/index.js";
-import { validateSignalUrl } from "../../dist/config.js";
+import { DEFAULT_LIMITS, validateSignalUrl } from "../../dist/config.js";
 import { generateIdeConfig } from "../../dist/ide-configs.js";
+import { isWireFrame } from "../../dist/protocol/wire.js";
 import { redactSecrets } from "../../dist/security/redact.js";
 
 describe("NDJSON O(n) Decoder", () => {
@@ -108,6 +109,24 @@ describe("Wire Framing & Anti-DoS Reassembler", () => {
     re.push(b[0]);
     assert.throws(() => re.push(c[0]), /concurrent/);
     re.clear();
+  });
+
+  it("rejects missing CRC32 checksum on single and final chunks", () => {
+    const single = { ...chunkJsonRpcMessage('{"ok":true}', "ep1", 1, 0, 16_384)[0], c: "" };
+    assert.equal(isWireFrame(single), false);
+    const re = new WireReassembler();
+    assert.throws(() => re.push(single), /CRC32/);
+
+    const multi = chunkJsonRpcMessage('{"x":"' + "y".repeat(40_000) + '"}', "ep1", 2, 0, 16_384);
+    const lastNoCrc = { ...multi[multi.length - 1], c: "" };
+    assert.equal(isWireFrame(lastNoCrc), false);
+    for (let i = 0; i < multi.length - 1; i++) re.push(multi[i]);
+    assert.throws(() => re.push(lastNoCrc), /CRC32/);
+    re.clear();
+  });
+
+  it("ensures default maxQueuedOutboundBytes covers maxMessageBytes", () => {
+    assert.ok(DEFAULT_LIMITS.maxQueuedOutboundBytes >= DEFAULT_LIMITS.maxMessageBytes);
   });
 });
 
