@@ -27,7 +27,7 @@ export const DEFAULT_LIMITS: LimitsConfig = Object.freeze({
   reassemblyTimeoutMs: 30_000,
   maxReplayBufferMessages: 256,
   maxReplayBufferBytes: 4 * 1024 * 1024,
-  maxQueuedOutboundBytes: 8 * 1024 * 1024,
+  maxQueuedOutboundBytes: 16 * 1024 * 1024, // >= maxMessageBytes so valid large frames do not failFatal
   signalMaxPayloadBytes: 64 * 1024,
   relayMaxPayloadBytes: 128 * 1024,
   signalAuthTimeoutMs: 5_000,
