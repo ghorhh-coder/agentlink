@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -384,6 +386,233 @@ describe("AgentLink End-to-End (Real werift P2P + Blind E2EE Relay + CLI)", () =
     );
 
     try {
+      const code = await new Promise((resolve) => cli.once("exit", resolve));
+      assert.equal(code, 1);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("blocks JSON-RPC batch arrays, missing toolName, id:null calls, and non-tool methods under --allow-tools", async () => {
+    const roomId = `room_policy_${randomBytes(6).toString("hex")}`;
+    const roomSecret = randomBytes(32);
+    const stdin = new PassThrough();
+    const outLines = [];
+    const rpc = createRpcDriver(stdin, outLines);
+
+    const host = await runHost({
+      signalUrl: server.url,
+      roomId,
+      roomSecret,
+      command: process.execPath,
+      args: [DEMO_SERVER],
+      mode: "relay",
+      policy: { allowTools: ["echo_raw"] },
+    });
+    const bridge = await runBridge({
+      signalUrl: server.url,
+      roomId,
+      roomSecret,
+      mode: "relay",
+      input: stdin,
+      outputLine: (line) => rpc.handleLine(line),
+    });
+
+    try {
+      await Promise.all([host.waitUntilReady(), bridge.waitUntilReady()]);
+
+      // Batch array bypass attempt
+      const batchResp = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("batch response timeout")), 5000);
+        const orig = rpc.handleLine.bind(rpc);
+        rpc.handleLine = (raw) => {
+          const parsed = JSON.parse(raw);
+          if (parsed.id === null && parsed.error?.code === -32600) {
+            clearTimeout(timer);
+            rpc.handleLine = orig;
+            resolve(parsed);
+            return;
+          }
+          orig(raw);
+        };
+        stdin.write(
+          JSON.stringify([
+            { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "delete_everything", arguments: {} } },
+          ]) + "\n",
+        );
+      });
+      assert.equal(batchResp.error.code, -32600);
+
+      // Non-tool method denied under strict allowTools
+      const resRead = await rpc.call("resources/read", { uri: "file:///etc/passwd" });
+      assert.equal(resRead.msg.error.code, -32001);
+
+      // tools/call with missing/non-string params.name denied
+      const missingName = await rpc.call("tools/call", { name: 123, arguments: {} });
+      assert.equal(missingName.msg.error.code, -32001);
+
+      // Allowed tool still succeeds (proves host remained healthy and id:null call was not executed)
+      stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id: null, method: "tools/call", params: { name: "crash_now", arguments: {} } }) +
+          "\n",
+      );
+      const ok = await rpc.call("tools/call", { name: "echo_raw", arguments: { text: "still-alive" } });
+      assert.equal(ok.msg.result.content[0].text, "still-alive");
+    } finally {
+      await bridge.close();
+      await host.close();
+      stdin.end();
+    }
+  });
+
+  it("cleans up spawned child MCP process when runHost connector.start() fails", async () => {
+    const pidFile = join(tmpdir(), `agentlink-orphan-${randomBytes(6).toString("hex")}.pid`);
+    const script = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 10000);`;
+    await assert.rejects(() =>
+      runHost({
+        signalUrl: "ws://127.0.0.1:1/ws",
+        roomId: `room_orphan_${randomBytes(6).toString("hex")}`,
+        roomSecret: randomBytes(32),
+        command: process.execPath,
+        args: ["-e", script],
+        mode: "relay",
+      }),
+    );
+    // Give Node a moment if the child was still starting when killed.
+    await new Promise((r) => setTimeout(r, 150));
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      try {
+        unlinkSync(pidFile);
+      } catch {
+        // Ignore cleanup failure.
+      }
+      assert.throws(() => process.kill(pid, 0), /ESRCH/, `orphan child PID ${pid} should have been killed`);
+    }
+  });
+
+  it("parses boolean flags before positionals and rejects invalid --p2p-timeout-ms in CLI", async () => {
+    const initCode = await new Promise((resolve) => {
+      const proc = spawn(
+        process.execPath,
+        [CLI_BIN, "init", "--windows", "antigravity", "--signal", "wss://sig.example.com/ws", "--room", "room12345678"],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      proc.once("exit", resolve);
+    });
+    assert.equal(initCode, 0);
+
+    const badTimeoutCode = await new Promise((resolve) => {
+      const proc = spawn(
+        process.execPath,
+        [
+          CLI_BIN,
+          "bridge",
+          "--signal",
+          server.url,
+          "--room",
+          "room_timeout_1234",
+          "--p2p-timeout-ms",
+          "abc",
+        ],
+        {
+          env: { ...process.env, AGENTLINK_KEY: randomBytes(32).toString("base64url") },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      proc.once("exit", resolve);
+    });
+    assert.equal(badTimeoutCode, 1);
+
+    const emptyAllowCode = await new Promise((resolve) => {
+      const proc = spawn(
+        process.execPath,
+        [
+          CLI_BIN,
+          "host",
+          "--signal",
+          server.url,
+          "--room",
+          "room_allow_empty_1",
+          "--allow-tools",
+          "--read-only",
+          "--",
+          process.execPath,
+          DEMO_SERVER,
+        ],
+        {
+          env: { ...process.env, AGENTLINK_KEY: randomBytes(32).toString("base64url") },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      proc.once("exit", resolve);
+    });
+    assert.equal(emptyAllowCode, 1);
+  });
+
+  it("exits non-zero from CLI bridge on post-ready fatal session error", async () => {
+    const roomId = `room_post_fatal_${randomBytes(6).toString("hex")}`;
+    const roomSecret = randomBytes(32);
+
+    const host = await runHost({
+      signalUrl: server.url,
+      roomId,
+      roomSecret,
+      command: process.execPath,
+      args: [DEMO_SERVER],
+      mode: "relay",
+      limits: {
+        maxChunkBytes: 16 * 1024,
+        maxMessageBytes: 16 * 1024 * 1024,
+        maxConcurrentReassemblies: 16,
+        reassemblyTimeoutMs: 30_000,
+        maxReplayBufferMessages: 256,
+        maxReplayBufferBytes: 4 * 1024 * 1024,
+        maxQueuedOutboundBytes: 16 * 1024 * 1024,
+        signalMaxPayloadBytes: 64 * 1024,
+        relayMaxPayloadBytes: 128 * 1024,
+        signalAuthTimeoutMs: 5_000,
+        reconnectGraceMs: 200,
+        clockSkewWarnMs: 10_000,
+        clockSkewFallbackMs: 45_000,
+        shutdownTimeoutMs: 3_000,
+      },
+    });
+
+    const cli = spawn(
+      process.execPath,
+      [CLI_BIN, "bridge", "--signal", server.url, "--room", roomId, "--mode", "relay"],
+      {
+        env: { ...process.env, AGENTLINK_KEY: roomSecret.toString("base64url") },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    try {
+      // Wait for CLI to complete MCP initialize (post-ready), then send malformed/oversized NDJSON or wait for host drop.
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("init timeout")), 10_000);
+        cli.stdout.once("data", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        cli.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "pf", version: "1" } },
+          }) + "\n",
+        );
+      });
+
+      // Trigger post-ready fatal error on CLI bridge by exceeding default 16 MiB outbound queue cap with two 9 MiB requests.
+      // Ignore EOF/EPIPE if the child exits fatally mid-write before the second payload finishes flushing.
+      cli.stdin.on("error", () => {});
+      const nineMb = "x".repeat(9 * 1024 * 1024);
+      cli.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo_raw", arguments: { text: nineMb } } }) + "\n");
+      cli.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo_raw", arguments: { text: nineMb } } }) + "\n");
+
       const code = await new Promise((resolve) => cli.once("exit", resolve));
       assert.equal(code, 1);
     } finally {

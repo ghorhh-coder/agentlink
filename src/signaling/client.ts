@@ -284,9 +284,17 @@ export class AgentLinkSignalClient extends EventEmitter {
     if (this.ws) {
       const ws = this.ws;
       this.ws = null;
+      const force = setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          ws.terminate();
+        }
+      }, 500);
+      force.unref?.();
+      ws.once("close", () => clearTimeout(force));
       try {
         ws.close(1000, "CLIENT_CLOSE");
       } catch {
+        clearTimeout(force);
         ws.terminate();
       }
     }
