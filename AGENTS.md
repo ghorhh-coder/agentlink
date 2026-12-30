@@ -1,9 +1,9 @@
-# AGENTS.md — AgentLink (`@agentlink/mcp`) Engineering Constitution
+# AGENTS.md — AgentLink (`@agentlinks/mcp`) Engineering Constitution
 
 Rules for every coding agent and contributor working in this repository.
 
 ## 1. Product Positioning & Scope
-- AgentLink is a **drop-in, zero-trust, E2EE transport for MCP** (`@agentlink/mcp`): primary P2P WebRTC DataChannel via `@realsafe/sdk@^0.2.1` (`config.rtc: werift`), plus opt-in blind E2EE WSS-443 relay fallback for UDP-blocked cloud dev-containers and corporate networks.
+- AgentLink is a **drop-in, zero-trust, E2EE transport for MCP** (`@agentlinks/mcp`): primary P2P WebRTC DataChannel via `@realsafe/sdk@^0.2.1` (`config.rtc: werift`), plus opt-in blind E2EE WSS-443 relay fallback for UDP-blocked cloud dev-containers and corporate networks.
 - Keep the codebase lean, single-package ESM, minimal runtime dependencies (`@realsafe/sdk`, `@modelcontextprotocol/sdk`, `werift`, `ws`). Do not add speculative frameworks or unrelated refactors.
 - Never claim support for paywalled hosted cloud agents as "free tier." Document actual platform constraints honestly.
 
