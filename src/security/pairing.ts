@@ -5,11 +5,13 @@ import {
   hkdfSync,
   randomBytes,
 } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isValidRoomId, validateSignalUrl, validateTransportMode, type TransportMode } from "../config.js";
 import type { PeerRole } from "../protocol/signal-types.js";
 
 export const MIN_SECRET_BYTES = 32;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const MAX_KEY_INPUT_BYTES = 4096;
 
 export interface DerivedRoomKeys {
   readonly signalAuthKey: Buffer;
@@ -25,8 +27,12 @@ export interface PairingBundle {
   readonly mode: TransportMode;
 }
 
-export function generatePairing(signalUrl: string, mode: TransportMode = "auto"): PairingBundle {
-  validateSignalUrl(signalUrl, true);
+export function generatePairing(
+  signalUrl: string,
+  mode: TransportMode = "auto",
+  allowInsecureWs = false,
+): PairingBundle {
+  validateSignalUrl(signalUrl, allowInsecureWs);
   const roomId = randomBytes(16).toString("base64url");
   const roomSecret = randomBytes(MIN_SECRET_BYTES);
   return { roomId, roomSecret, signalUrl, mode };
@@ -39,6 +45,10 @@ export function decodeRoomSecret(raw: string): Buffer {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     throw new Error("Room secret must not be empty.");
+  }
+  // Node's Buffer.from(..., "base64url") silently drops invalid characters; reject corrupted keys explicitly.
+  if (!BASE64URL_RE.test(trimmed)) {
+    throw new Error("Room secret must be valid unpadded base64url characters only.");
   }
   const decoded = Buffer.from(trimmed, "base64url");
   if (decoded.byteLength < MIN_SECRET_BYTES) {
@@ -147,6 +157,16 @@ export interface SecretInputOptions {
 
 export async function resolveRoomSecret(opts: SecretInputOptions): Promise<Buffer> {
   if (opts.keyFile) {
+    const st = statSync(opts.keyFile);
+    if (!st.isFile()) {
+      throw new Error("--key-file must point to a regular file.");
+    }
+    if (st.size > MAX_KEY_INPUT_BYTES) {
+      throw new Error(`--key-file exceeded ${MAX_KEY_INPUT_BYTES} byte limit.`);
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      opts.warn?.("Key file has group/other permissions; run chmod 600 on it.");
+    }
     const content = readFileSync(opts.keyFile, "utf8");
     return decodeRoomSecret(content);
   }
@@ -156,7 +176,7 @@ export async function resolveRoomSecret(opts: SecretInputOptions): Promise<Buffe
     for await (const chunk of process.stdin) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.byteLength;
-      if (total > 4096) throw new Error("--key-stdin input exceeded 4096 bytes.");
+      if (total > MAX_KEY_INPUT_BYTES) throw new Error(`--key-stdin input exceeded ${MAX_KEY_INPUT_BYTES} bytes.`);
       chunks.push(buf);
     }
     return decodeRoomSecret(Buffer.concat(chunks).toString("utf8"));

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import {
+  AgentLinkTransport,
   chunkJsonRpcMessage,
   computeBindMac,
   crc32Hex,
@@ -23,6 +24,7 @@ import {
 import { DEFAULT_LIMITS, validateSignalUrl } from "../../dist/config.js";
 import { generateIdeConfig } from "../../dist/ide-configs.js";
 import { isWireFrame } from "../../dist/protocol/wire.js";
+import { decodeRoomSecret } from "../../dist/security/pairing.js";
 import { redactSecrets } from "../../dist/security/redact.js";
 
 describe("NDJSON O(n) Decoder", () => {
@@ -206,6 +208,27 @@ describe("Policy, Dedup, URL Guards, Redaction, IDE Emitters", () => {
     const allowOnly = new ToolPolicy({ allowTools: ["safe_query"] });
     assert.equal(allowOnly.evaluate("safe_query").allowed, true);
     assert.equal(allowOnly.evaluate("read_anything_else").allowed, false);
+    assert.equal(allowOnly.evaluateMethod("initialize").allowed, true);
+    assert.equal(allowOnly.evaluateMethod("tools/list").allowed, true);
+    assert.equal(allowOnly.evaluateMethod("tools/call").allowed, true);
+    assert.equal(allowOnly.evaluateMethod("notifications/initialized").allowed, true);
+    assert.equal(allowOnly.evaluateMethod("resources/read").allowed, false);
+    assert.equal(allowOnly.evaluateMethod("prompts/get").allowed, false);
+    assert.equal(allowOnly.evaluateMethod("sampling/createMessage").allowed, false);
+
+    // Explicit empty allowlist must fail closed (deny all tools), not disable policy.
+    const emptyAllow = new ToolPolicy({ allowTools: [] });
+    assert.equal(emptyAllow.isActive(), true);
+    assert.equal(emptyAllow.evaluate("safe_query").allowed, false);
+    assert.equal(emptyAllow.evaluateMethod("resources/read").allowed, false);
+
+    // camelCase & acronym destructive names must be caught by --read-only.
+    for (const bad of ["deleteUser", "writeFile", "dropTable", "dropDBTable", "runSql", "executeQuery", "gitPush", "resetDatabase"]) {
+      assert.equal(p.evaluate(bad).allowed, false, `expected read-only to block ${bad}`);
+    }
+    for (const good of ["readFile", "getUser", "query_readonly", "echo_raw"]) {
+      assert.equal(p.evaluate(good).allowed, true, `expected read-only to allow ${good}`);
+    }
   });
 
   it("strips AgentLink and sensitive env vars unless allowlisted", () => {
@@ -215,13 +238,27 @@ describe("Policy, Dedup, URL Guards, Redaction, IDE Emitters", () => {
         AGENTLINK_KEY: "supersecret",
         GITHUB_TOKEN: "ghp_secret",
         DATABASE_URL: "postgres://...",
+        SUPABASE_SERVICE_ROLE_KEY: "sbp_secret",
+        JWT_SECRET: "jwt_val",
+        GROQ_API_KEY: "gsk_val",
+        VERCEL_TOKEN: "vcp_val",
+        AZURE_CLIENT_ID: "az_val",
+        CUSTOM_API_KEY: "custom_val",
+        NPM_CONFIG__AUTHTOKEN: "npm_val",
         KEEP_ME: "yes",
       },
-      ["DATABASE_URL"],
+      ["DATABASE_URL", "AGENTLINK_KEY"],
     );
     assert.equal(clean.PATH, "/usr/bin");
     assert.equal(clean.AGENTLINK_KEY, undefined);
     assert.equal(clean.GITHUB_TOKEN, undefined);
+    assert.equal(clean.SUPABASE_SERVICE_ROLE_KEY, undefined);
+    assert.equal(clean.JWT_SECRET, undefined);
+    assert.equal(clean.GROQ_API_KEY, undefined);
+    assert.equal(clean.VERCEL_TOKEN, undefined);
+    assert.equal(clean.AZURE_CLIENT_ID, undefined);
+    assert.equal(clean.CUSTOM_API_KEY, undefined);
+    assert.equal(clean.NPM_CONFIG__AUTHTOKEN, undefined);
     assert.equal(clean.DATABASE_URL, "postgres://...");
     assert.equal(clean.KEEP_ME, "yes");
   });
@@ -233,6 +270,19 @@ describe("Policy, Dedup, URL Guards, Redaction, IDE Emitters", () => {
     dedup.recordCompleted("e1", 1, '{"ok":true}');
     assert.deepEqual(dedup.checkOrMarkInFlight("e1", 1), { status: "completed", response: '{"ok":true}' });
     assert.deepEqual(dedup.checkOrMarkInFlight("e2", 1), { status: "new" });
+
+    // Custom epoch containing ':' must preserve exact pending IDs.
+    assert.deepEqual(dedup.checkOrMarkInFlight("ns:ep1", 42), { status: "new" });
+    assert.deepEqual(dedup.checkOrMarkInFlight("ns:ep1", "req:9"), { status: "new" });
+    assert.deepEqual(dedup.getPendingIds(), [1, 42, "req:9"]);
+
+    // Repeated recordCompleted for the same key must not double-count cachedBytes.
+    const smallDedup = new RequestDeduplicator({ maxBytes: 120 });
+    smallDedup.recordCompleted("e", 1, "a".repeat(60));
+    smallDedup.recordCompleted("e", 1, "b".repeat(60));
+    smallDedup.recordCompleted("e", 2, "c".repeat(60));
+    assert.equal(smallDedup.checkOrMarkInFlight("e", 1).status, "completed");
+    assert.equal(smallDedup.checkOrMarkInFlight("e", 2).status, "completed");
   });
 
   it("blocks plaintext non-loopback ws:// and redacts secrets", () => {
@@ -240,11 +290,32 @@ describe("Policy, Dedup, URL Guards, Redaction, IDE Emitters", () => {
     assert.doesNotThrow(() => validateSignalUrl("ws://127.0.0.1:8787/ws"));
     assert.throws(() => validateSignalUrl("ws://evil.example.com:8787/ws"), /plaintext/);
     assert.throws(() => validateSignalUrl("http://127.0.0.1:8787/ws"), /Unsupported/);
+    assert.throws(() => generatePairing("ws://evil.example.com:8787/ws"), /plaintext/);
+    assert.doesNotThrow(() => generatePairing("ws://127.0.0.1:8787/ws"));
+    assert.throws(() => decodeRoomSecret("!".repeat(50)), /base64url/);
+    assert.throws(() => decodeRoomSecret(`${"A".repeat(20)} ${"A".repeat(25)}`), /base64url/);
 
     assert.equal(
       redactSecrets("agentlink://v1/room123456?s=wss://x/ws#SECRETVALUE Bearer abcdef123456"),
       "agentlink://v1/room123456?s=wss://x/ws#[REDACTED] Bearer [REDACTED]",
     );
+    assert.equal(
+      redactSecrets('--key "topsecret" --key=othersecret AGENTLINK_KEY: "envsecret" turns://u:p@host ?apiKey=k123'),
+      '--key "[REDACTED]" --key=[REDACTED] AGENTLINK_KEY: "[REDACTED]" turns://u:[REDACTED]@host ?apiKey=[REDACTED]',
+    );
+  });
+
+  it("rejects pending AgentLinkTransport.start() when close() is called early", async () => {
+    const transport = new AgentLinkTransport({
+      signalUrl: "ws://127.0.0.1:1/ws",
+      roomId: "room_abort_test",
+      roomSecret: randomBytes(32),
+      role: "client",
+      mode: "relay",
+    });
+    const startPromise = transport.start();
+    await transport.close();
+    await assert.rejects(() => startPromise, /closed before becoming ready|ECONNREFUSED|closed/i);
   });
 
   it("emits accurate IDE-specific config formats", () => {

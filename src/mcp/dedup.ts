@@ -17,7 +17,7 @@ export class RequestDeduplicator {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly maxBytes: number;
-  private readonly inFlight = new Set<string>();
+  private readonly inFlight = new Map<string, string | number>();
   private readonly completed = new Map<string, CompletedEntry>();
   private cachedBytes = 0;
 
@@ -41,13 +41,19 @@ export class RequestDeduplicator {
     if (this.inFlight.has(key)) {
       return { status: "in-flight" };
     }
-    this.inFlight.add(key);
+    this.inFlight.set(key, id);
     return { status: "new" };
   }
 
   public recordCompleted(epoch: string, id: string | number, response: string): void {
+    this.evictExpired();
     const key = this.makeKey(epoch, id);
     this.inFlight.delete(key);
+    const existing = this.completed.get(key);
+    if (existing) {
+      this.completed.delete(key);
+      this.cachedBytes -= existing.bytes;
+    }
     const bytes = Buffer.byteLength(response, "utf8");
     if (bytes > this.maxBytes) return;
     while (
@@ -73,15 +79,7 @@ export class RequestDeduplicator {
   }
 
   public getPendingIds(): Array<string | number> {
-    const out: Array<string | number> = [];
-    for (const key of this.inFlight) {
-      const parts = key.split(":");
-      if (parts.length < 3) continue;
-      const type = parts[1];
-      const rawId = parts.slice(2).join(":");
-      out.push(type === "number" ? Number(rawId) : rawId);
-    }
-    return out;
+    return Array.from(this.inFlight.values());
   }
 
   private evictExpired(): void {

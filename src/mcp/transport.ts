@@ -24,6 +24,7 @@ export interface AgentLinkTransportOptions {
 export class AgentLinkTransport implements Transport {
   private readonly opts: AgentLinkTransportOptions;
   private connector: PeerConnector | null = null;
+  private rejectPendingStart: ((err: Error) => void) | null = null;
   private started = false;
   private closed = false;
 
@@ -43,6 +44,19 @@ export class AgentLinkTransport implements Transport {
     this.started = true;
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      const settleResolve = (): void => {
+        if (settled) return;
+        settled = true;
+        this.rejectPendingStart = null;
+        resolve();
+      };
+      const settleReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        this.rejectPendingStart = null;
+        reject(err);
+      };
+      this.rejectPendingStart = settleReject;
       const connector = new PeerConnector({
         signalUrl: this.opts.signalUrl,
         roomId: this.opts.roomId,
@@ -56,28 +70,30 @@ export class AgentLinkTransport implements Transport {
         limits: this.opts.limits,
         onReady: () => {
           this.sessionId = connector.sessionEpoch;
-          if (!settled) {
-            settled = true;
-            resolve();
-          }
+          settleResolve();
         },
         onMessage: (utf8JsonRpc) => {
           try {
-            const parsed = JSON.parse(utf8JsonRpc) as JSONRPCMessage;
-            this.onmessage?.(parsed);
+            const parsed: unknown = JSON.parse(utf8JsonRpc);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("Received non-object JSON-RPC payload.");
+            }
+            this.onmessage?.(parsed as JSONRPCMessage);
           } catch (err) {
             this.onerror?.(err instanceof Error ? err : new Error(String(err)));
           }
         },
         onFatalError: (err) => {
           if (!settled) {
-            settled = true;
-            reject(err);
+            settleReject(err);
           } else {
             this.onerror?.(err);
           }
         },
         onClose: () => {
+          if (!settled) {
+            settleReject(new Error("AgentLinkTransport closed before becoming ready."));
+          }
           if (!this.closed) {
             this.closed = true;
             this.onclose?.();
@@ -88,8 +104,7 @@ export class AgentLinkTransport implements Transport {
       void connector.start().catch((err: unknown) => {
         const error = err instanceof Error ? err : new Error(String(err));
         if (!settled) {
-          settled = true;
-          reject(error);
+          settleReject(error);
         } else {
           this.onerror?.(error);
         }
@@ -110,8 +125,11 @@ export class AgentLinkTransport implements Transport {
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const rejectStart = this.rejectPendingStart;
+    this.rejectPendingStart = null;
     this.connector?.close("transport_close");
     this.connector = null;
+    rejectStart?.(new Error("AgentLinkTransport closed before becoming ready."));
     this.onclose?.();
   }
 }

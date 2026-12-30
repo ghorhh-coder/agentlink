@@ -17,6 +17,7 @@ export interface BridgeOptions {
 }
 
 export interface RunningBridge {
+  getFatalError(): Error | null;
   waitUntilReady(): Promise<"webrtc" | "relay">;
   waitForClose(): Promise<void>;
   close(): Promise<void>;
@@ -62,6 +63,7 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
   const decoder = new NdjsonDecoder(limits.maxMessageBytes);
   const pendingIds = new Set<string | number>();
   let closed = false;
+  let fatalError: Error | null = null;
 
   let resolveReady!: (kind: "webrtc" | "relay") => void;
   let rejectReady!: (err: Error) => void;
@@ -100,8 +102,16 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
     closePromise = (async () => {
       input.off("data", onData);
       input.off("end", onEnd);
+      input.off("error", onInputError);
+      if (isDefaultStdio) {
+        process.stdout.off("error", onStdoutError);
+      }
       if (typeof input.pause === "function") {
         input.pause();
+      }
+      // On Windows/POSIX pipes, a paused stdin handle keeps the event loop alive until unref'd.
+      if (isDefaultStdio && typeof (input as NodeJS.ReadStream).unref === "function") {
+        (input as NodeJS.ReadStream).unref();
       }
       if (emitErrors) {
         failPendingRequests(reason);
@@ -143,6 +153,7 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
       else input.resume();
     },
     onFatalError: (err) => {
+      if (!fatalError) fatalError = err;
       log("error", "bridge", "Fatal session error", { err: errorMessage(err) });
       if (!readySettled) {
         readySettled = true;
@@ -160,12 +171,18 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
     const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
     try {
       for (const line of decoder.push(buf)) {
+        if (closed) break;
         const reqId = trackRequestId(line);
         if (reqId !== null) pendingIds.add(reqId);
-        connector.sendMessage(line);
+        if (!connector.sendMessage(line)) {
+          if (reqId !== null) pendingIds.delete(reqId);
+          break;
+        }
       }
     } catch (err) {
-      log("error", "bridge", "NDJSON decode error", { err: errorMessage(err) });
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (!fatalError) fatalError = error;
+      log("error", "bridge", "NDJSON decode error", { err: errorMessage(error) });
       void shutdown("ndjson_error", true);
     }
   };
@@ -175,8 +192,22 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
     void shutdown("stdin_eof", false);
   };
 
+  const onInputError = (err: Error): void => {
+    log("warn", "bridge", "stdin stream error; closing tunnel", { err: errorMessage(err) });
+    void shutdown("stdin_error", false);
+  };
+
+  const onStdoutError = (err: NodeJS.ErrnoException): void => {
+    log("warn", "bridge", "stdout stream error; closing tunnel", { err: errorMessage(err) });
+    void shutdown(err.code === "EPIPE" ? "stdout_epipe" : "stdout_error", false);
+  };
+
   input.on("data", onData);
   input.on("end", onEnd);
+  input.on("error", onInputError);
+  if (isDefaultStdio) {
+    process.stdout.on("error", onStdoutError);
+  }
 
   try {
     await connector.start();
@@ -186,6 +217,7 @@ export async function runBridge(opts: BridgeOptions): Promise<RunningBridge> {
   }
 
   return {
+    getFatalError: () => fatalError,
     waitUntilReady: () => readyPromise,
     waitForClose: () => closedPromise,
     close: () => shutdown("local_close", false),

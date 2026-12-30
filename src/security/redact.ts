@@ -1,8 +1,11 @@
 const REDACT_PATTERNS: readonly RegExp[] = [
   /(agentlink:\/\/[^\s#]+#)[^\s"'<>]+/gi,
   /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
-  /([?&](?:key|token|secret|credential|auth)=)[^&\s"'<>]+/gi,
-  /(AGENTLINK_KEY=)[^\s"']+/gi,
+  /([?&](?:api[-_]?key|access[-_]?token|client[-_]?secret|key|token|secret|credential|auth)=)[^&\s"'<>]+/gi,
+  /(AGENTLINK_(?:KEY|URI)(?:\s*[:=]\s*["']?))[^\s"',}]+/gi,
+  /(--key(?:\s+|=)["']?)[^\s"']+/gi,
+  /(turns?:\/\/[^:\s/@]+:)[^@\s/]+/gi,
+  /(credential["']?\s*[:=]\s*["']?)[^\s"',}]+/gi,
 ];
 
 export function redactSecrets(input: string): string {

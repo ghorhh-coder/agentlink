@@ -24,6 +24,7 @@ export interface HostOptions {
 
 export interface RunningHost {
   readonly sessionEpoch: string;
+  getFatalError(): Error | null;
   waitUntilReady(): Promise<"webrtc" | "relay">;
   waitForClose(): Promise<void>;
   close(): Promise<void>;
@@ -35,14 +36,20 @@ interface EnvelopeMeta {
   readonly toolName?: string;
   readonly isRequest: boolean;
   readonly isResponse: boolean;
+  readonly isBatch: boolean;
+  readonly parsed?: Record<string, unknown>;
 }
 
 function inspectJsonRpc(raw: string): EnvelopeMeta {
   try {
-    const obj = JSON.parse(raw) as Record<string, unknown>;
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-      return { isRequest: false, isResponse: false };
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return { isRequest: false, isResponse: false, isBatch: true };
     }
+    if (!parsed || typeof parsed !== "object") {
+      return { isRequest: false, isResponse: false, isBatch: false };
+    }
+    const obj = parsed as Record<string, unknown>;
     const idRaw = obj["id"];
     const hasId = typeof idRaw === "string" || typeof idRaw === "number" || idRaw === null;
     const id = hasId ? (idRaw as string | number | null) : undefined;
@@ -52,6 +59,7 @@ function inspectJsonRpc(raw: string): EnvelopeMeta {
       method === "tools/call" &&
       params &&
       typeof params === "object" &&
+      !Array.isArray(params) &&
       typeof (params as Record<string, unknown>)["name"] === "string"
         ? ((params as Record<string, unknown>)["name"] as string)
         : undefined;
@@ -62,13 +70,15 @@ function inspectJsonRpc(raw: string): EnvelopeMeta {
       ...(toolName !== undefined ? { toolName } : {}),
       isRequest: method !== undefined && (typeof id === "string" || typeof id === "number"),
       isResponse: hasResultOrError && (typeof id === "string" || typeof id === "number"),
+      isBatch: false,
+      parsed: obj,
     };
   } catch {
-    return { isRequest: false, isResponse: false };
+    return { isRequest: false, isResponse: false, isBatch: false };
   }
 }
 
-function makeErrorResponse(id: string | number, code: number, message: string): string {
+function makeErrorResponse(id: string | number | null, code: number, message: string): string {
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
@@ -80,6 +90,7 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
   const requestKey = (id: string | number): string => `${typeof id}:${String(id)}`;
   let child: ManagedStdioProcess | null = null;
   let closed = false;
+  let fatalError: Error | null = null;
 
   let resolveReady!: (kind: "webrtc" | "relay") => void;
   let rejectReady!: (err: Error) => void;
@@ -102,7 +113,8 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
     decision: "allow" | "deny",
     reason?: string,
   ): void => {
-    opts.auditSink?.({
+    if (!opts.auditSink) return;
+    opts.auditSink({
       ts: new Date().toISOString(),
       direction,
       kind,
@@ -153,16 +165,50 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
       const meta = inspectJsonRpc(utf8JsonRpc);
       const bytes = Buffer.byteLength(utf8JsonRpc, "utf8");
 
-      if (meta.isRequest && (typeof meta.id === "string" || typeof meta.id === "number")) {
-        if (meta.method === "tools/call" && meta.toolName !== undefined) {
-          const check = policy.evaluate(meta.toolName);
-          if (!check.allowed) {
-            emitAudit("policy", "denied", meta, bytes, "deny", check.reason);
-            connector.sendMessage(makeErrorResponse(meta.id, -32001, check.reason ?? "Tool call denied."));
-            return;
+      // Reject JSON-RPC batch arrays fail-closed so they cannot bypass policy, dedup, or audit.
+      if (meta.isBatch) {
+        const reason = "JSON-RPC batch requests are not supported by AgentLink host.";
+        emitAudit("policy", "denied", meta, bytes, "deny", reason);
+        connector.sendMessage(makeErrorResponse(null, -32600, reason));
+        return;
+      }
+
+      // Enforce policy on ANY message carrying a method (including id:null or omitted id),
+      // so peers cannot bypass policy checks by disguising requests as notifications.
+      if (meta.method !== undefined) {
+        const methodCheck = policy.evaluateMethod(meta.method);
+        if (!methodCheck.allowed) {
+          emitAudit("policy", "denied", meta, bytes, "deny", methodCheck.reason);
+          if (typeof meta.id === "string" || typeof meta.id === "number") {
+            connector.sendMessage(makeErrorResponse(meta.id, -32001, methodCheck.reason ?? "Method denied."));
           }
+          return;
         }
 
+        if (meta.method === "tools/call") {
+          if (meta.toolName === undefined) {
+            if (policy.isActive()) {
+              const reason = "Tool call missing valid string params.name.";
+              emitAudit("policy", "denied", meta, bytes, "deny", reason);
+              if (typeof meta.id === "string" || typeof meta.id === "number") {
+                connector.sendMessage(makeErrorResponse(meta.id, -32001, reason));
+              }
+              return;
+            }
+          } else {
+            const check = policy.evaluate(meta.toolName);
+            if (!check.allowed) {
+              emitAudit("policy", "denied", meta, bytes, "deny", check.reason);
+              if (typeof meta.id === "string" || typeof meta.id === "number") {
+                connector.sendMessage(makeErrorResponse(meta.id, -32001, check.reason ?? "Tool call denied."));
+              }
+              return;
+            }
+          }
+        }
+      }
+
+      if (meta.isRequest && (typeof meta.id === "string" || typeof meta.id === "number")) {
         const dedupState = dedup.checkOrMarkInFlight(epoch, meta.id);
         if (dedupState.status === "completed") {
           log("debug", "host", "Replaying cached response for duplicate request", { id: meta.id });
@@ -190,6 +236,7 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
       }
     },
     onFatalError: (err) => {
+      if (!fatalError) fatalError = err;
       log("error", "host", "Fatal session error", { err: errorMessage(err) });
       if (!readySettled) {
         readySettled = true;
@@ -216,8 +263,8 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
         const key = requestKey(meta.id);
         const tracked = inFlightRequests.get(key);
         inFlightRequests.delete(key);
-        if (tracked?.isToolsList) {
-          const filtered = policy.filterToolsListResponse(line);
+        if (tracked?.isToolsList && meta.parsed) {
+          const filtered = policy.filterToolsListObject(meta.parsed);
           if (filtered !== null) outbound = filtered;
         }
         // Complete under the originating peer epoch so dedup matches checkOrMarkInFlight.
@@ -248,6 +295,7 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
       }
     },
     onError: (err) => {
+      if (!fatalError) fatalError = err;
       log("error", "host", "Child MCP process error", { err: errorMessage(err) });
       if (!readySettled) {
         readySettled = true;
@@ -257,10 +305,17 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
     },
   });
 
-  await connector.start();
+  try {
+    await connector.start();
+  } catch (err) {
+    // Ensure spawned child MCP server is never leaked as an orphan when signaling startup fails.
+    await shutdown();
+    throw err;
+  }
 
   return {
     sessionEpoch: connector.sessionEpoch,
+    getFatalError: () => fatalError,
     waitUntilReady: () => readyPromise,
     waitForClose: () => closedPromise,
     close: shutdown,

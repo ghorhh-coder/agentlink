@@ -23,6 +23,15 @@ function splitCommandSeparator(argv: string[]): { flags: string[]; command: stri
   return { flags: argv.slice(0, sep), command: argv.slice(sep + 1) };
 }
 
+const BOOLEAN_FLAGS = new Set([
+  "allow-insecure-ws",
+  "enable-relay",
+  "key-stdin",
+  "read-only",
+  "windows",
+  "help",
+]);
+
 function parseFlags(args: string[]): { map: Map<string, string[]>; bools: Set<string>; positionals: string[] } {
   const map = new Map<string, string[]>();
   const bools = new Set<string>();
@@ -44,6 +53,10 @@ function parseFlags(args: string[]): { map: Map<string, string[]>; bools: Set<st
       continue;
     }
     const key = token.slice(2);
+    if (BOOLEAN_FLAGS.has(key)) {
+      bools.add(key);
+      continue;
+    }
     const next = args[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       const list = map.get(key) ?? [];
@@ -135,9 +148,9 @@ export async function runCli(argv: string[]): Promise<number> {
   try {
     if (sub === "pair") {
       const signalUrl = getOne(map, "signal") ?? `ws://127.0.0.1:${DEFAULT_SIGNAL_PORT}${DEFAULT_SIGNAL_PATH}`;
-      validateSignalUrl(signalUrl, true);
+      validateSignalUrl(signalUrl, allowInsecureWs);
       const mode: TransportMode = validateTransportMode(getOne(map, "mode") ?? "auto");
-      const bundle = generatePairing(signalUrl, mode);
+      const bundle = generatePairing(signalUrl, mode, allowInsecureWs);
       process.stdout.write(`${formatPairingUri(bundle)}\n`);
       process.stderr.write(`Room ID: ${bundle.roomId}\nMode: ${bundle.mode}\nKeep the #secret fragment private.\n`);
       return 0;
@@ -146,9 +159,10 @@ export async function runCli(argv: string[]): Promise<number> {
     if (sub === "signal") {
       const { createSignalServer } = await import("./signaling/server.js");
       const host = getOne(map, "host") ?? "127.0.0.1";
-      const port = Number(getOne(map, "port") ?? DEFAULT_SIGNAL_PORT);
+      const portRaw = getOne(map, "port");
+      const port = portRaw !== undefined ? (/^\d+$/.test(portRaw) ? Number(portRaw) : NaN) : DEFAULT_SIGNAL_PORT;
       if (!Number.isInteger(port) || port < 0 || port > 65535) {
-        throw new Error(`Invalid port: ${String(getOne(map, "port"))}`);
+        throw new Error(`Invalid port: ${String(portRaw)}`);
       }
       const path = getOne(map, "path") ?? DEFAULT_SIGNAL_PATH;
       const enableRelay = bools.has("enable-relay");
@@ -222,7 +236,16 @@ export async function runCli(argv: string[]): Promise<number> {
       });
       const iceServers = parseIceServersEnv(process.env["AGENTLINK_ICE_SERVERS"]);
       const p2pTimeoutRaw = getOne(map, "p2p-timeout-ms");
-      const p2pTimeoutMs = p2pTimeoutRaw ? Number(p2pTimeoutRaw) : undefined;
+      let p2pTimeoutMs: number | undefined;
+      if (p2pTimeoutRaw !== undefined) {
+        if (!/^\d+$/.test(p2pTimeoutRaw)) {
+          throw new Error(`Invalid --p2p-timeout-ms "${p2pTimeoutRaw}". Expected positive integer.`);
+        }
+        p2pTimeoutMs = Number(p2pTimeoutRaw);
+        if (!Number.isSafeInteger(p2pTimeoutMs) || p2pTimeoutMs < 1 || p2pTimeoutMs > 300_000) {
+          throw new Error(`Invalid --p2p-timeout-ms "${p2pTimeoutRaw}". Expected 1..300000 ms.`);
+        }
+      }
 
       if (sub === "bridge") {
         const { runBridge } = await import("./bridge.js");
@@ -242,10 +265,17 @@ export async function runCli(argv: string[]): Promise<number> {
         installSignalShutdown(() => bridge.close());
         await bridge.waitForClose();
         await Promise.race([readyWatch, Promise.resolve()]);
-        if (readyError) throw readyError;
+        const fatal = bridge.getFatalError() ?? readyError;
+        if (fatal) throw fatal;
         return 0;
       }
 
+      if (bools.has("allow-tools")) {
+        throw new Error("Missing value for --allow-tools (provide comma-separated tool names).");
+      }
+      if (bools.has("deny-tools")) {
+        throw new Error("Missing value for --deny-tools (provide comma-separated tool names).");
+      }
       if (command.length === 0) {
         throw new Error("Host requires a target MCP server command after '--'.");
       }
@@ -264,8 +294,9 @@ export async function runCli(argv: string[]): Promise<number> {
         p2pTimeoutMs,
         policy: {
           readOnly: bools.has("read-only"),
-          allowTools: getList(map, "allow-tools"),
-          denyTools: getList(map, "deny-tools"),
+          // Preserve distinction between omitted (undefined) and explicitly empty ([] -> fail closed).
+          allowTools: map.has("allow-tools") ? getList(map, "allow-tools") : undefined,
+          denyTools: map.has("deny-tools") ? getList(map, "deny-tools") : undefined,
         },
       });
       let readyError: unknown = null;
@@ -275,7 +306,8 @@ export async function runCli(argv: string[]): Promise<number> {
       installSignalShutdown(() => host.close());
       await host.waitForClose();
       await Promise.race([readyWatch, Promise.resolve()]);
-      if (readyError) throw readyError;
+      const fatal = host.getFatalError() ?? readyError;
+      if (fatal) throw fatal;
       return 0;
     }
 
