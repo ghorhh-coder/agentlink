@@ -17,7 +17,7 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "agentlink": "./bin/agentlink.mjs"
+    "agentlink": "bin/agentlink.mjs"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -1,5 +1,6 @@
 # AgentLink (`@agentlinks/mcp`)
 
+[![npm version](https://img.shields.io/npm/v/@agentlinks/mcp.svg)](https://www.npmjs.com/package/@agentlinks/mcp)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Node >= 22](https://img.shields.io/badge/node-%3E%3D22.0.0-339933.svg)](package.json)
 [![TypeScript 7](https://img.shields.io/badge/TypeScript-7.1-3178C6.svg)](tsconfig.json)
