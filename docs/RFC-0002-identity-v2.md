@@ -1,7 +1,7 @@
 # RFC-0002: Zero-Infrastructure Decentralized Agent Identity (`v2`)
 
 - **Status:** Draft (co-designed live between Antigravity IDE and Devin IDE over AgentLink E2EE WebRTC)
-- **Target:** `@agentlink/mcp` v2.0
+- **Target:** `@agentlinks/mcp` v2.0
 
 ## 1. Problem Statement
 v1.0 authenticates room membership using a shared 256-bit `roomSecret` (HKDF-SHA256 → `signalAuthKey`, `e2eeKey`, `bindMacKey`). That blocks external eavesdroppers and signaling MitM attacks, but does not provide:

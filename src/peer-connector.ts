@@ -122,6 +122,15 @@ export class PeerConnector {
       }
     });
 
+    this.signal.on("welcome", (info) => {
+      if (this.closed) return;
+      // Attach synchronously inside the welcome event so an immediate relay `eh` frame
+      // from the already-present peer cannot arrive during the await microtask and be dropped.
+      if (info.peerPresent && info.peerId && !this.activeTargetId) {
+        void this.attachForPeer(info.peerId);
+      }
+    });
+
     const welcome = await this.signal.connect();
     const absSkew = Math.abs(welcome.clockSkewMs);
     if (absSkew > this.limits.clockSkewWarnMs) {
@@ -130,9 +139,9 @@ export class PeerConnector {
       });
     }
 
-    if (welcome.peerPresent && welcome.peerId) {
+    if (welcome.peerPresent && welcome.peerId && !this.activeTargetId) {
       await this.attachForPeer(welcome.peerId);
-    } else {
+    } else if (!this.activeTargetId) {
       log("info", this.opts.role, "Waiting for peer to join room", { roomId: this.opts.roomId });
     }
   }

@@ -1,6 +1,6 @@
 # Contributing to AgentLink
 
-Thanks for contributing to `@agentlink/mcp`!
+Thanks for contributing to `@agentlinks/mcp`!
 
 ## Local Setup
 

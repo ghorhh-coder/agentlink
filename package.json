@@ -1,5 +1,5 @@
 {
-  "name": "@agentlink/mcp",
+  "name": "@agentlinks/mcp",
   "version": "1.0.0",
   "description": "Drop-in zero-trust E2EE WebRTC transport and stdio bridge for Model Context Protocol (MCP) servers.",
   "type": "module",
@@ -17,7 +17,7 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "agentlink": "./bin/agentlink.mjs"
+    "agentlink": "bin/agentlink.mjs"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

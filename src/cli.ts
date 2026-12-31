@@ -84,7 +84,7 @@ function getList(map: Map<string, string[]>, key: string): string[] {
 }
 
 function printHelp(): void {
-  process.stderr.write(`AgentLink (@agentlink/mcp) — Zero-trust E2EE WebRTC transport for MCP
+  process.stderr.write(`AgentLink (@agentlinks/mcp) — Zero-trust E2EE WebRTC transport for MCP
 
 Usage:
   agentlink signal [--host 127.0.0.1] [--port ${DEFAULT_SIGNAL_PORT}] [--path ${DEFAULT_SIGNAL_PATH}] [--enable-relay] [--allow-origin <origin>]

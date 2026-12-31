@@ -65,8 +65,8 @@ export function generateIdeConfig(opts: {
   ];
   const command = opts.windows ? "cmd.exe" : "npx";
   const args = opts.windows
-    ? ["/c", "npx", "-y", "@agentlink/mcp", ...baseArgs]
-    : ["-y", "@agentlink/mcp", ...baseArgs];
+    ? ["/c", "npx", "-y", "@agentlinks/mcp", ...baseArgs]
+    : ["-y", "@agentlinks/mcp", ...baseArgs];
   const env = { [keyEnvVar]: "<paste-room-secret-from-agentlink-pair>" };
 
   switch (opts.target) {
