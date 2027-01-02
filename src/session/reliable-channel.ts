@@ -15,12 +15,20 @@ interface BufferedOutbound {
   readonly seq: number;
   readonly bytes: number;
   readonly frames: readonly DataWireFrame[];
+  nextFrameIdx: number;
+}
+
+interface PeerCandidate {
+  readonly epoch: string;
+  readonly nonce: string;
 }
 
 export interface ReliableChannelCallbacks {
   readonly onReady: (transportKind: "webrtc" | "relay") => void;
   readonly onMessage: (utf8JsonRpc: string, epoch: string, seq: number) => void;
   readonly onBackpressure?: ((paused: boolean) => void) | undefined;
+  readonly onPeerEpochRotated?: ((previousEpoch: string, nextEpoch: string) => void) | undefined;
+  readonly onPeerDisconnected?: ((reason: string) => void) | undefined;
   readonly onFatalError: (err: Error) => void;
   readonly onClose: (reason: string) => void;
 }
@@ -30,6 +38,7 @@ export interface ReliableChannelOptions {
   readonly role: PeerRole;
   readonly bindMacKey: Uint8Array;
   readonly epoch?: string | undefined;
+  readonly allowPeerEpochRotation?: boolean | undefined;
   readonly limits?: LimitsConfig | undefined;
   readonly callbacks: ReliableChannelCallbacks;
 }
@@ -46,6 +55,7 @@ export class ReliableSessionChannel {
   private readonly peerRole: PeerRole;
   private readonly bindMacKey: Uint8Array;
   private readonly localEpoch: string;
+  private readonly allowPeerEpochRotation: boolean;
   private readonly limits: LimitsConfig;
   private readonly callbacks: ReliableChannelCallbacks;
   private readonly reassembler: WireReassembler;
@@ -54,7 +64,8 @@ export class ReliableSessionChannel {
   private localNonce = "";
   private peerEpoch: string | null = null;
   private peerNonce: string | null = null;
-  private sentAckMac = false;
+  private pendingPeer: PeerCandidate | null = null;
+  private sentAckForNonce: string | null = null;
   private verified = false;
   private readyFired = false;
   private closed = false;
@@ -65,6 +76,10 @@ export class ReliableSessionChannel {
   private lastInSeq = 0;
   private replayBuffer: BufferedOutbound[] = [];
   private replayBytes = 0;
+  private pendingFlush = false;
+  private resendDelayMs = 100;
+  private resendTimer: NodeJS.Timeout | null = null;
+  private lastResyncSentAt = 0;
   private pingTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: ReliableChannelOptions) {
@@ -73,6 +88,7 @@ export class ReliableSessionChannel {
     this.peerRole = opts.role === "host" ? "client" : "host";
     this.bindMacKey = opts.bindMacKey;
     this.localEpoch = opts.epoch ?? randomBytes(12).toString("base64url");
+    this.allowPeerEpochRotation = opts.allowPeerEpochRotation ?? opts.role === "host";
     this.limits = opts.limits ?? DEFAULT_LIMITS;
     this.callbacks = opts.callbacks;
     this.reassembler = new WireReassembler({
@@ -86,6 +102,18 @@ export class ReliableSessionChannel {
     return this.localEpoch;
   }
 
+  public get peerSessionEpoch(): string | null {
+    return this.peerEpoch;
+  }
+
+  public get adapterKind(): "webrtc" | "relay" | null {
+    return this.adapter?.kind ?? null;
+  }
+
+  public get isVerified(): boolean {
+    return !this.closed && this.verified;
+  }
+
   public get isReady(): boolean {
     return !this.closed && this.verified && this.adapter !== null && this.adapter.isOpen();
   }
@@ -94,8 +122,9 @@ export class ReliableSessionChannel {
     this.detachAdapter();
     this.adapter = adapter;
     this.verified = false;
-    this.sentAckMac = false;
+    this.sentAckForNonce = null;
     this.peerNonce = null;
+    this.pendingPeer = null;
     this.localNonce = randomBytes(24).toString("base64url");
   }
 
@@ -104,12 +133,16 @@ export class ReliableSessionChannel {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    this.clearResendTimer();
     if (this.adapter) {
       const old = this.adapter;
       this.adapter = null;
       old.close();
     }
     this.verified = false;
+    this.pendingPeer = null;
+    this.sentAckForNonce = null;
+    this.lastResyncSentAt = 0;
     this.reassembler.clear();
   }
 
@@ -133,28 +166,52 @@ export class ReliableSessionChannel {
       case "eh": {
         if (this.verified) return;
         if (this.peerEpoch !== null && frame.e !== this.peerEpoch) {
-          this.failFatal(new Error("Peer restarted with a new session epoch; aborting stale session."));
+          if (!this.allowPeerEpochRotation) {
+            this.failFatal(
+              new Error("Peer restarted with a new session epoch; aborting stale session."),
+              4003,
+              "E2E_AUTH_FAILED",
+            );
+            return;
+          }
+          // Stage candidate epoch without mutating active session state until mutual HMAC passes.
+          this.pendingPeer = { epoch: frame.e, nonce: frame.n };
+          this.sendBindAck(this.pendingPeer);
           return;
         }
+        this.pendingPeer = null;
         this.peerEpoch = frame.e;
         this.peerNonce = frame.n;
-        this.sendBindAck();
+        this.sendBindAck({ epoch: this.peerEpoch, nonce: this.peerNonce });
         return;
       }
       case "ea": {
         if (this.verified) return;
-        if (!this.peerNonce || !this.peerEpoch) {
-          this.failFatal(new Error("Received E2E_ACK before E2E_HELLO."));
+        const rotating =
+          this.pendingPeer !== null &&
+          frame.e === this.pendingPeer.epoch &&
+          frame.n === this.pendingPeer.nonce;
+        const candidate: PeerCandidate | null = rotating
+          ? this.pendingPeer
+          : this.peerEpoch && this.peerNonce
+            ? { epoch: this.peerEpoch, nonce: this.peerNonce }
+            : null;
+        if (!candidate) {
+          this.failFatal(new Error("Received E2E_ACK before E2E_HELLO."), 4003, "E2E_AUTH_FAILED");
           return;
         }
-        if (frame.e !== this.peerEpoch || frame.n !== this.peerNonce) {
-          this.failFatal(new Error("E2E_ACK epoch/nonce mismatch."));
+        if (frame.e !== candidate.epoch || frame.n !== candidate.nonce) {
+          this.failFatal(new Error("E2E_ACK epoch/nonce mismatch."), 4003, "E2E_AUTH_FAILED");
           return;
         }
         const localFp = this.adapter.getLocalFingerprint();
         const remoteFp = this.adapter.getRemoteFingerprint();
         if (this.adapter.kind === "webrtc" && (!localFp || !remoteFp)) {
-          this.failFatal(new Error("Missing DTLS fingerprints on WebRTC channel; failing closed."));
+          this.failFatal(
+            new Error("Missing DTLS fingerprints on WebRTC channel; failing closed."),
+            4003,
+            "E2E_AUTH_FAILED",
+          );
           return;
         }
         const valid = verifyBindMac(
@@ -164,9 +221,9 @@ export class ReliableSessionChannel {
             transportKind: this.adapter.kind,
             signerRole: this.peerRole,
             peerRole: this.role,
-            signerEpoch: this.peerEpoch,
+            signerEpoch: candidate.epoch,
             peerEpoch: this.localEpoch,
-            signerNonce: this.peerNonce,
+            signerNonce: candidate.nonce,
             peerNonce: this.localNonce,
             signerFingerprint: remoteFp,
             peerFingerprint: localFp,
@@ -174,10 +231,24 @@ export class ReliableSessionChannel {
           frame.m,
         );
         if (!valid) {
+          if (rotating) this.pendingPeer = null;
           this.failFatal(
             new Error("E2E mutual HMAC verification failed (wrong key or signaling MitM detected)."),
+            4003,
+            "E2E_AUTH_FAILED",
           );
           return;
+        }
+
+        let rotated = false;
+        if (rotating && this.peerEpoch !== null && this.peerEpoch !== candidate.epoch) {
+          const previousEpoch = this.peerEpoch;
+          this.peerEpoch = candidate.epoch;
+          this.peerNonce = candidate.nonce;
+          this.pendingPeer = null;
+          this.resetSessionStateForRotation();
+          rotated = true;
+          this.callbacks.onPeerEpochRotated?.(previousEpoch, candidate.epoch);
         }
 
         this.verified = true;
@@ -185,8 +256,8 @@ export class ReliableSessionChannel {
         if (!this.readyFired) {
           this.readyFired = true;
           this.callbacks.onReady(this.adapter.kind);
-        } else {
-          // Request peer to replay anything missed after lastInSeq on reconnect.
+        } else if (!rotated) {
+          // Request peer to replay anything missed after lastInSeq on same-epoch reconnect.
           this.adapter.sendFrame({ v: 1, k: "rs", e: this.localEpoch, a: this.lastInSeq });
         }
         this.flushPendingReplay();
@@ -194,7 +265,11 @@ export class ReliableSessionChannel {
       }
       case "da": {
         if (!this.verified) {
-          this.failFatal(new Error("Rejected data frame received prior to E2E verification."));
+          this.failFatal(
+            new Error("Rejected data frame received prior to E2E verification."),
+            4003,
+            "E2E_AUTH_FAILED",
+          );
           return;
         }
         this.applyAck(frame.a);
@@ -202,7 +277,7 @@ export class ReliableSessionChannel {
         try {
           msg = this.reassembler.push(frame);
         } catch (err) {
-          this.failFatal(new Error(`Reassembly rejected: ${errorMessage(err)}`));
+          this.failFatal(new Error(`Reassembly rejected: ${errorMessage(err)}`), 4002, "PROTOCOL_ERROR");
           return;
         }
         if (!msg) return;
@@ -212,11 +287,16 @@ export class ReliableSessionChannel {
           return;
         }
         if (msg.seq > this.lastInSeq + 1) {
-          // Sequence gap detected; ask peer to replay strictly after lastInSeq.
-          this.adapter.sendFrame({ v: 1, k: "rs", e: this.localEpoch, a: this.lastInSeq });
+          // Debounce resync requests to prevent O(N^2) replay storms on bursts of out-of-order messages.
+          const now = Date.now();
+          if (now - this.lastResyncSentAt >= 200) {
+            this.lastResyncSentAt = now;
+            this.adapter.sendFrame({ v: 1, k: "rs", e: this.localEpoch, a: this.lastInSeq });
+          }
           return;
         }
         this.lastInSeq = msg.seq;
+        this.lastResyncSentAt = 0;
         this.adapter.sendFrame({ v: 1, k: "ak", e: this.localEpoch, a: this.lastInSeq });
         this.callbacks.onMessage(msg.text, msg.epoch, msg.seq);
         return;
@@ -241,18 +321,45 @@ export class ReliableSessionChannel {
         return;
       case "cl": {
         log("info", "session", "Peer sent graceful close", { code: frame.code, reason: frame.reason });
+        if (frame.code === 1000 && this.allowPeerEpochRotation) {
+          // Keep long-lived host alive across clean IDE bridge probes/restarts.
+          this.detachAdapter();
+          this.callbacks.onPeerDisconnected?.(frame.reason || "peer_closed");
+          return;
+        }
         this.close(false, frame.reason || "peer_closed");
         return;
       }
     }
   }
 
-  private sendBindAck(): void {
-    if (this.sentAckMac || !this.adapter || !this.peerEpoch || !this.peerNonce) return;
+  private resetSessionStateForRotation(): void {
+    this.clearResendTimer();
+    this.pendingFlush = false;
+    this.resendDelayMs = 100;
+    this.lastResyncSentAt = 0;
+    this.nextOutSeq = 1;
+    this.highestPeerAck = 0;
+    this.lastInSeq = 0;
+    this.replayBuffer = [];
+    this.replayBytes = 0;
+    this.reassembler.clear();
+    if (this.paused) {
+      this.paused = false;
+      this.callbacks.onBackpressure?.(false);
+    }
+  }
+
+  private sendBindAck(candidate: PeerCandidate): void {
+    if (this.sentAckForNonce === candidate.nonce || !this.adapter) return;
     const localFp = this.adapter.getLocalFingerprint();
     const remoteFp = this.adapter.getRemoteFingerprint();
     if (this.adapter.kind === "webrtc" && (!localFp || !remoteFp)) {
-      this.failFatal(new Error("Missing DTLS fingerprints on WebRTC channel; failing closed."));
+      this.failFatal(
+        new Error("Missing DTLS fingerprints on WebRTC channel; failing closed."),
+        4003,
+        "E2E_AUTH_FAILED",
+      );
       return;
     }
     const mac = computeBindMac(this.bindMacKey, {
@@ -261,13 +368,13 @@ export class ReliableSessionChannel {
       signerRole: this.role,
       peerRole: this.peerRole,
       signerEpoch: this.localEpoch,
-      peerEpoch: this.peerEpoch,
+      peerEpoch: candidate.epoch,
       signerNonce: this.localNonce,
-      peerNonce: this.peerNonce,
+      peerNonce: candidate.nonce,
       signerFingerprint: localFp,
       peerFingerprint: remoteFp,
     });
-    this.sentAckMac = true;
+    this.sentAckForNonce = candidate.nonce;
     this.adapter.sendFrame({
       v: 1,
       k: "ea",
@@ -289,7 +396,11 @@ export class ReliableSessionChannel {
       throw new Error(`Outbound message (${byteLen}B) exceeds maxMessageBytes.`);
     }
     if (this.replayBytes + byteLen > this.limits.maxQueuedOutboundBytes) {
-      this.failFatal(new Error("Outbound replay queue exceeded maxQueuedOutboundBytes."));
+      this.failFatal(
+        new Error("Outbound replay queue exceeded maxQueuedOutboundBytes."),
+        4008,
+        "RESOURCE_LIMIT",
+      );
       return false;
     }
 
@@ -303,20 +414,57 @@ export class ReliableSessionChannel {
       this.limits.maxMessageBytes,
     );
 
-    const entry: BufferedOutbound = { seq, bytes: byteLen, frames };
+    const entry: BufferedOutbound = { seq, bytes: byteLen, frames, nextFrameIdx: 0 };
     this.replayBuffer.push(entry);
     this.replayBytes += byteLen;
-    this.enforceReplayBufferWarning();
 
     if (this.isReady && this.adapter) {
-      for (const frame of frames) {
-        if (!this.adapter.sendFrame(frame)) {
-          break;
-        }
-      }
+      this.flushUnsentChunks();
     }
     this.updateBackpressure();
     return true;
+  }
+
+  private flushUnsentChunks(): void {
+    if (!this.adapter || !this.adapter.isOpen() || !this.verified) return;
+    let progressed = false;
+    for (const item of this.replayBuffer) {
+      while (item.nextFrameIdx < item.frames.length) {
+        const frame = item.frames[item.nextFrameIdx]!;
+        if (!this.adapter.sendFrame(frame)) {
+          this.pendingFlush = true;
+          if (progressed) this.resendDelayMs = 100;
+          this.scheduleResend();
+          return;
+        }
+        item.nextFrameIdx++;
+        progressed = true;
+      }
+    }
+    this.pendingFlush = false;
+    this.resendDelayMs = 100;
+    this.clearResendTimer();
+  }
+
+  private scheduleResend(): void {
+    if (this.resendTimer || this.closed || !this.pendingFlush) return;
+    const delay = this.resendDelayMs;
+    this.resendDelayMs = Math.min(500, this.resendDelayMs * 2);
+    this.resendTimer = setTimeout(() => {
+      this.resendTimer = null;
+      if (this.closed || !this.pendingFlush) return;
+      if (this.isReady) {
+        this.flushUnsentChunks();
+      }
+    }, delay);
+    this.resendTimer.unref?.();
+  }
+
+  private clearResendTimer(): void {
+    if (this.resendTimer) {
+      clearTimeout(this.resendTimer);
+      this.resendTimer = null;
+    }
   }
 
   private applyAck(ackSeq: number): void {
@@ -326,6 +474,10 @@ export class ReliableSessionChannel {
       const removed = this.replayBuffer.shift()!;
       this.replayBytes -= removed.bytes;
     }
+    if (this.replayBuffer.length === 0) {
+      this.pendingFlush = false;
+      this.clearResendTimer();
+    }
     this.updateBackpressure();
   }
 
@@ -333,30 +485,13 @@ export class ReliableSessionChannel {
     if (!this.adapter || !this.adapter.isOpen() || !this.verified) return;
     for (const item of this.replayBuffer) {
       if (item.seq <= peerLastSeq) continue;
-      for (const frame of item.frames) {
-        if (!this.adapter.sendFrame(frame)) return;
-      }
+      item.nextFrameIdx = 0;
     }
+    this.flushUnsentChunks();
   }
 
   private flushPendingReplay(): void {
     this.retransmitAfter(this.highestPeerAck);
-  }
-
-  private enforceReplayBufferWarning(): void {
-    if (
-      this.replayBuffer.length > this.limits.maxReplayBufferMessages ||
-      this.replayBytes > this.limits.maxReplayBufferBytes
-    ) {
-      // Only evict already-acked entries; if unacked exceeds maxQueuedOutboundBytes we fail fast.
-      while (
-        this.replayBuffer.length > this.limits.maxReplayBufferMessages &&
-        this.replayBuffer[0]!.seq <= this.highestPeerAck
-      ) {
-        const removed = this.replayBuffer.shift()!;
-        this.replayBytes -= removed.bytes;
-      }
-    }
   }
 
   private updateBackpressure(): void {
@@ -381,10 +516,10 @@ export class ReliableSessionChannel {
     this.pingTimer.unref?.();
   }
 
-  private failFatal(err: Error): void {
+  private failFatal(err: Error, code = 4003, reason = "E2E_AUTH_FAILED"): void {
     if (this.closed) return;
     if (this.adapter?.isOpen()) {
-      this.adapter.sendFrame({ v: 1, k: "cl", code: 4003, reason: "E2E_AUTH_FAILED" });
+      this.adapter.sendFrame({ v: 1, k: "cl", code, reason });
     }
     this.callbacks.onFatalError(err);
     this.close(false, err.message);

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { errorMessage } from "../logging.js";
 import type { PeerRole } from "../protocol/signal-types.js";
 import { isWireFrame, type WireFrame } from "../protocol/wire.js";
@@ -11,7 +12,16 @@ export interface RelayEngineOptions {
   readonly role: PeerRole;
   readonly e2eeKey: Uint8Array;
   readonly targetPeerId: string;
+  readonly initialMaxInSeq?: bigint | undefined;
   readonly callbacks: DataPlaneCallbacks;
+}
+
+/**
+ * Seed relay sequence from wall-clock ms shifted left 16 bits + random jitter so a recreated
+ * adapter emits strictly higher uint64 sequences without breaking v1 wire format.
+ */
+function initialRelaySeq(): bigint {
+  return BigInt(Date.now()) * 65_536n + BigInt(randomBytes(2).readUInt16BE(0));
 }
 
 /**
@@ -27,8 +37,10 @@ export class BlindRelayDataPlane implements DataPlaneAdapter {
   private readonly e2eeKey: Uint8Array;
   private readonly callbacks: DataPlaneCallbacks;
   private readonly relayHandler: (from: string, data: string) => void;
-  private outSeq = 0n;
+  private readonly welcomeHandler: () => void;
+  private outSeq: bigint = initialRelaySeq();
   private maxInSeq = 0n;
+  private openFired = false;
   private closed = false;
 
   constructor(opts: RelayEngineOptions) {
@@ -38,6 +50,7 @@ export class BlindRelayDataPlane implements DataPlaneAdapter {
     this.sendDir = opts.role === "host" ? "h2c" : "c2h";
     this.recvDir = opts.role === "host" ? "c2h" : "h2c";
     this.callbacks = opts.callbacks;
+    this.maxInSeq = opts.initialMaxInSeq ?? 0n;
 
     this.relayHandler = (from, data) => {
       if (this.closed || from !== opts.targetPeerId) return;
@@ -59,11 +72,21 @@ export class BlindRelayDataPlane implements DataPlaneAdapter {
       }
     };
 
+    // Fire onOpen once signaling finishes authenticating if start() ran during a WS blip.
+    this.welcomeHandler = () => {
+      if (!this.closed && !this.openFired && this.isOpen()) {
+        this.openFired = true;
+        this.callbacks.onOpen();
+      }
+    };
+
     this.signal.on("relay", this.relayHandler);
+    this.signal.on("welcome", this.welcomeHandler);
   }
 
   public start(): void {
-    if (!this.closed && this.isOpen()) {
+    if (!this.closed && !this.openFired && this.isOpen()) {
+      this.openFired = true;
       this.callbacks.onOpen();
     }
   }
@@ -97,5 +120,6 @@ export class BlindRelayDataPlane implements DataPlaneAdapter {
     if (this.closed) return;
     this.closed = true;
     this.signal.off("relay", this.relayHandler);
+    this.signal.off("welcome", this.welcomeHandler);
   }
 }

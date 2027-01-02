@@ -73,7 +73,7 @@ export type ServerSignalFrame =
     };
 
 const PEER_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
-const SIGNAL_TYPES = new Set(["offer", "answer", "candidate", "ready", "peer-ready"]);
+const SIGNAL_TYPES = new Set(["offer", "answer", "candidate", "ready", "peer-ready", "fallback-relay"]);
 
 export function isValidPeerId(v: unknown): v is string {
   return typeof v === "string" && PEER_ID_RE.test(v);

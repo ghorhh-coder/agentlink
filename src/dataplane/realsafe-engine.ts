@@ -16,7 +16,7 @@ export interface RealSafeEngineOptions {
 }
 
 /**
- * L0 WebRTC adapter powered by @realsafe/sdk@0.2.1 with werift injected
+ * L0 WebRTC adapter powered by @realsafe/sdk@^0.3.0 with werift injected
  * strictly via config.rtc (zero globalThis mutation).
  */
 export class RealSafeDataPlane implements DataPlaneAdapter {
@@ -34,20 +34,8 @@ export class RealSafeDataPlane implements DataPlaneAdapter {
     this.signal = opts.signal;
     this.callbacks = opts.callbacks;
 
-    // werift@0.29.4 throws on iceCandidatePoolSize > 0 while @realsafe/sdk@0.2.1 passes 4.
-    class WeriftCompatPeerConnection extends werift.RTCPeerConnection {
-      constructor(config?: ConstructorParameters<typeof werift.RTCPeerConnection>[0]) {
-        if (!config) {
-          super();
-          return;
-        }
-        const { iceCandidatePoolSize: _ignored, ...rest } = config as Record<string, unknown>;
-        super(rest as ConstructorParameters<typeof werift.RTCPeerConnection>[0]);
-      }
-    }
-
     const rtcImpl = {
-      RTCPeerConnection: WeriftCompatPeerConnection,
+      RTCPeerConnection: werift.RTCPeerConnection,
       RTCSessionDescription: werift.RTCSessionDescription,
       RTCIceCandidate: werift.RTCIceCandidate,
     } as unknown as RealSafeRtcImplementation;
@@ -68,7 +56,14 @@ export class RealSafeDataPlane implements DataPlaneAdapter {
           const sdp = (payload as { sdp?: unknown }).sdp;
           if (typeof sdp === "string") {
             const fp = extractDtlsFingerprints(sdp);
-            if (fp) this.localFingerprint = fp;
+            if (fp) {
+              if (this.open && this.localFingerprint && fp !== this.localFingerprint) {
+                this.callbacks.onError(new Error("Local DTLS fingerprint changed during active WebRTC session."));
+                this.close();
+                return;
+              }
+              this.localFingerprint = fp;
+            }
           }
         }
         const ok = this.signal.sendSignal(to, type, payload);
@@ -112,7 +107,14 @@ export class RealSafeDataPlane implements DataPlaneAdapter {
         const sdp = (payload as { sdp?: unknown }).sdp;
         if (typeof sdp === "string") {
           const fp = extractDtlsFingerprints(sdp);
-          if (fp) this.remoteFingerprint = fp;
+          if (fp) {
+            if (this.open && this.remoteFingerprint && fp !== this.remoteFingerprint) {
+              this.callbacks.onError(new Error("Remote DTLS fingerprint changed during active WebRTC session."));
+              this.close();
+              return;
+            }
+            this.remoteFingerprint = fp;
+          }
         }
       }
       void this.mesh.handleIncomingSignal(type, payload).catch((err: unknown) => {

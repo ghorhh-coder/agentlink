@@ -87,6 +87,8 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
   const policy = new ToolPolicy(opts.policy);
   const dedup = new RequestDeduplicator();
   const inFlightRequests = new Map<string, { epoch: string; isToolsList: boolean }>();
+  // Counts unreturned responses per request key from rotated old epochs (FIFO drop avoids cross-epoch collision).
+  const staleInFlight = new Map<string, number>();
   const requestKey = (id: string | number): string => `${typeof id}:${String(id)}`;
   let child: ManagedStdioProcess | null = null;
   let closed = false;
@@ -135,6 +137,7 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
       connector.close("host_shutdown");
       dedup.clear();
       inFlightRequests.clear();
+      staleInFlight.clear();
       if (child) {
         await child.killTree(limits.shutdownTimeoutMs);
         child = null;
@@ -235,6 +238,24 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
         connector.sendMessage(makeErrorResponse(meta.id, -32000, "Host MCP process is unavailable."));
       }
     },
+    onBackpressure: (paused) => {
+      if (!closed && child) {
+        child.setStdoutPaused(paused);
+      }
+    },
+    onPeerEpochRotated: (previousEpoch, nextEpoch) => {
+      log("info", "host", "Peer rotated to new verified session epoch", {
+        previousEpoch,
+        nextEpoch,
+      });
+      for (const [key, entry] of inFlightRequests.entries()) {
+        if (entry.epoch === previousEpoch) {
+          inFlightRequests.delete(key);
+          staleInFlight.set(key, (staleInFlight.get(key) ?? 0) + 1);
+        }
+      }
+      dedup.clear();
+    },
     onFatalError: (err) => {
       if (!fatalError) fatalError = err;
       log("error", "host", "Fatal session error", { err: errorMessage(err) });
@@ -261,6 +282,13 @@ export async function runHost(opts: HostOptions): Promise<RunningHost> {
       let outbound = line;
       if (meta.isResponse && (typeof meta.id === "string" || typeof meta.id === "number")) {
         const key = requestKey(meta.id);
+        const staleCount = staleInFlight.get(key) ?? 0;
+        if (staleCount > 0) {
+          if (staleCount === 1) staleInFlight.delete(key);
+          else staleInFlight.set(key, staleCount - 1);
+          log("debug", "host", "Dropped stale response from rotated peer epoch", { id: meta.id });
+          return;
+        }
         const tracked = inFlightRequests.get(key);
         inFlightRequests.delete(key);
         if (tracked?.isToolsList && meta.parsed) {

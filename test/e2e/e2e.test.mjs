@@ -619,4 +619,115 @@ describe("AgentLink End-to-End (Real werift P2P + Blind E2EE Relay + CLI)", () =
       await host.close();
     }
   });
+
+  it("keeps live direct P2P WebRTC running even after the signaling server is killed", async () => {
+    const dedicated = await createSignalServer({
+      host: "127.0.0.1",
+      port: 0,
+      enableRelay: true,
+    });
+    const roomId = `room_sigkill_${randomBytes(6).toString("hex")}`;
+    const roomSecret = randomBytes(32);
+    const stdin = new PassThrough();
+    const outLines = [];
+    const rpc = createRpcDriver(stdin, outLines);
+
+    let host;
+    let bridge;
+    try {
+      host = await runHost({
+        signalUrl: dedicated.url,
+        roomId,
+        roomSecret,
+        command: process.execPath,
+        args: [DEMO_SERVER],
+        mode: "p2p",
+        iceServers: [],
+      });
+      bridge = await runBridge({
+        signalUrl: dedicated.url,
+        roomId,
+        roomSecret,
+        mode: "p2p",
+        iceServers: [],
+        input: stdin,
+        outputLine: (line) => rpc.handleLine(line),
+      });
+      const [hk, bk] = await Promise.all([host.waitUntilReady(), bridge.waitUntilReady()]);
+      assert.equal(hk, "webrtc");
+      assert.equal(bk, "webrtc");
+
+      const first = await rpc.call("tools/call", { name: "echo_raw", arguments: { text: "before-kill" } });
+      assert.equal(first.msg.result.content[0].text, "before-kill");
+
+      // Kill the signaling server completely mid-session.
+      await dedicated.close();
+      await new Promise((r) => setTimeout(r, 150));
+
+      const second = await rpc.call("tools/call", { name: "echo_raw", arguments: { text: "after-kill" } });
+      assert.equal(second.msg.result.content[0].text, "after-kill");
+    } finally {
+      await bridge?.close();
+      await host?.close();
+      stdin.end();
+      await dedicated.close().catch(() => {});
+    }
+  });
+
+  it("keeps host alive across IDE bridge close and rotates cleanly to a new peer sessionEpoch", async () => {
+    const roomId = `room_reconn_${randomBytes(6).toString("hex")}`;
+    const roomSecret = randomBytes(32);
+    const host = await runHost({
+      signalUrl: server.url,
+      roomId,
+      roomSecret,
+      command: process.execPath,
+      args: [DEMO_SERVER],
+      mode: "relay",
+    });
+
+    const stdin1 = new PassThrough();
+    const out1 = [];
+    const rpc1 = createRpcDriver(stdin1, out1);
+    const bridge1 = await runBridge({
+      signalUrl: server.url,
+      roomId,
+      roomSecret,
+      mode: "relay",
+      input: stdin1,
+      outputLine: (line) => rpc1.handleLine(line),
+    });
+
+    try {
+      await Promise.all([host.waitUntilReady(), bridge1.waitUntilReady()]);
+      const r1 = await rpc1.call("tools/call", { name: "echo_raw", arguments: { text: "from-bridge-1" } });
+      assert.equal(r1.msg.result.content[0].text, "from-bridge-1");
+      await bridge1.close();
+      stdin1.end();
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Second bridge process connects with a brand-new peerId + sessionEpoch against the SAME host.
+      const stdin2 = new PassThrough();
+      const out2 = [];
+      const rpc2 = createRpcDriver(stdin2, out2);
+      const bridge2 = await runBridge({
+        signalUrl: server.url,
+        roomId,
+        roomSecret,
+        mode: "relay",
+        input: stdin2,
+        outputLine: (line) => rpc2.handleLine(line),
+      });
+      try {
+        await bridge2.waitUntilReady();
+        const r2 = await rpc2.call("tools/call", { name: "echo_raw", arguments: { text: "from-bridge-2" } });
+        assert.equal(r2.msg.result.content[0].text, "from-bridge-2");
+      } finally {
+        await bridge2.close();
+        stdin2.end();
+      }
+    } finally {
+      await host.close();
+    }
+  });
 });

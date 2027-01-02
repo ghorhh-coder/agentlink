@@ -131,6 +131,12 @@ export class ManagedStdioProcess {
     return true;
   }
 
+  public setStdoutPaused(paused: boolean): void {
+    if (this.exited || this.killing || this.child.stdout.destroyed) return;
+    if (paused) this.child.stdout.pause();
+    else this.child.stdout.resume();
+  }
+
   public async killTree(graceMs = 1500): Promise<void> {
     if (this.exited || this.killing) return;
     this.killing = true;
