@@ -5,7 +5,8 @@ import { RealSafeDataPlane } from "./dataplane/realsafe-engine.js";
 import { BlindRelayDataPlane } from "./dataplane/relay-engine.js";
 import { errorMessage, log } from "./logging.js";
 import type { PeerRole } from "./protocol/signal-types.js";
-import { deriveRoomKeys } from "./security/pairing.js";
+import { isWireFrame } from "./protocol/wire.js";
+import { decryptRelayFrame, deriveRoomKeys } from "./security/pairing.js";
 import { ReliableSessionChannel } from "./session/reliable-channel.js";
 import { AgentLinkSignalClient } from "./signaling/client.js";
 
@@ -19,10 +20,12 @@ export interface PeerConnectorOptions {
   readonly iceServers?: readonly IceServerConfig[] | undefined;
   readonly allowInsecureWs?: boolean | undefined;
   readonly p2pTimeoutMs?: number | undefined;
+  readonly allowPeerEpochRotation?: boolean | undefined;
   readonly limits?: LimitsConfig | undefined;
   readonly onReady: (transportKind: "webrtc" | "relay") => void;
   readonly onMessage: (utf8JsonRpc: string, epoch: string, seq: number) => void;
   readonly onBackpressure?: ((paused: boolean) => void) | undefined;
+  readonly onPeerEpochRotated?: ((previousEpoch: string, nextEpoch: string) => void) | undefined;
   readonly onFatalError: (err: Error) => void;
   readonly onClose: (reason: string) => void;
 }
@@ -39,6 +42,8 @@ export class PeerConnector {
   private p2pTimer: NodeJS.Timeout | null = null;
   private graceTimer: NodeJS.Timeout | null = null;
   private activeTargetId: string | null = null;
+  private relayFallbackHandler: ((from: string, data: string) => void) | null = null;
+  private signalFallbackHandler: ((from: string, type: string, payload: unknown) => void) | null = null;
   private connecting = false;
   private closed = false;
 
@@ -63,22 +68,33 @@ export class PeerConnector {
       roomId: opts.roomId,
       role: opts.role,
       bindMacKey: this.keys.bindMacKey,
+      allowPeerEpochRotation: opts.allowPeerEpochRotation ?? opts.role === "host",
       limits: this.limits,
       callbacks: {
         onReady: (kind) => {
           this.clearP2pTimer();
           this.clearGraceTimer();
+          this.clearFallbackListeners();
           log("info", opts.role, "E2EE tunnel ready", { transport: kind });
           opts.onReady(kind);
         },
         onMessage: opts.onMessage,
         onBackpressure: opts.onBackpressure,
+        onPeerEpochRotated: opts.onPeerEpochRotated,
+        onPeerDisconnected: (reason) => {
+          this.clearP2pTimer();
+          this.clearGraceTimer();
+          this.clearFallbackListeners();
+          this.activeTargetId = null;
+          log("info", opts.role, "Peer disconnected cleanly; waiting for next session", { reason });
+        },
         onFatalError: (err) => {
           opts.onFatalError(err);
           this.close("fatal_error");
         },
         onClose: (reason) => {
           this.clearTimers();
+          this.clearFallbackListeners();
           this.signal.close();
           opts.onClose(reason);
         },
@@ -98,16 +114,26 @@ export class PeerConnector {
     this.signal.on("peer-joined", (remoteId: string) => {
       if (this.closed) return;
       log("debug", this.opts.role, "Peer joined room", { peerId: remoteId });
+      // Keep a live direct WebRTC tunnel untouched when the same peer's signaling WS reconnects.
+      if (this.session.adapterKind === "webrtc" && this.session.isReady && remoteId === this.activeTargetId) {
+        return;
+      }
       this.clearGraceTimer();
       void this.attachForPeer(remoteId);
     });
 
     this.signal.on("peer-left", (remoteId: string) => {
       if (this.closed || this.activeTargetId !== remoteId) return;
+      // Signaling is strictly ephemeral after direct WebRTC is verified; never tear down a live P2P channel.
+      if (this.session.adapterKind === "webrtc" && this.session.isReady) {
+        log("warn", this.opts.role, "Signaling peer-left while direct WebRTC channel is live; keeping P2P tunnel open");
+        return;
+      }
       log("warn", this.opts.role, "Peer left room; waiting for reconnect grace window", {
         graceMs: this.limits.reconnectGraceMs,
       });
       this.clearP2pTimer();
+      this.clearFallbackListeners();
       this.session.detachAdapter();
       this.activeTargetId = null;
       this.startGraceTimer();
@@ -202,6 +228,7 @@ export class PeerConnector {
 
   private attachWebRtc(targetPeerId: string): void {
     this.clearP2pTimer();
+    this.clearFallbackListeners();
     const adapter = new RealSafeDataPlane({
       signal: this.signal,
       targetPeerId,
@@ -212,9 +239,36 @@ export class PeerConnector {
     this.session.attachAdapter(adapter);
 
     if (this.mode === "auto" && this.signal.isRelayEnabled) {
+      // Promote synchronously if the peer falls back to blind relay first, avoiding split-brain races
+      // even against older signaling servers that do not forward "fallback-relay".
+      const recvDir = this.opts.role === "host" ? "c2h" : "h2c";
+      this.signalFallbackHandler = (from, type) => {
+        if (this.closed || from !== targetPeerId || type !== "fallback-relay") return;
+        if (this.session.isVerified || this.activeTargetId !== targetPeerId) return;
+        log("warn", this.opts.role, "Peer requested blind E2EE relay fallback");
+        this.attachRelay(targetPeerId);
+      };
+      this.relayFallbackHandler = (from, data) => {
+        if (this.closed || from !== targetPeerId) return;
+        if (this.session.isVerified || this.activeTargetId !== targetPeerId) return;
+        try {
+          const { seq, plaintext } = decryptRelayFrame(this.keys.e2eeKey, this.opts.roomId, recvDir, data);
+          const parsed: unknown = JSON.parse(plaintext);
+          if (!isWireFrame(parsed) || parsed.k !== "eh") return;
+          log("warn", this.opts.role, "Peer initiated blind E2EE relay handshake; switching from WebRTC");
+          this.attachRelay(targetPeerId, seq);
+          this.session.handleFrame(parsed);
+        } catch {
+          // Ignore invalid/unreadable relay frames while still attempting WebRTC.
+        }
+      };
+      this.signal.on("signal", this.signalFallbackHandler);
+      this.signal.on("relay", this.relayFallbackHandler);
+
       this.p2pTimer = setTimeout(() => {
         if (!this.closed && !this.session.isReady && this.activeTargetId === targetPeerId) {
           log("warn", this.opts.role, "WebRTC negotiation timed out; falling back to blind E2EE WSS relay");
+          this.signal.sendSignal(targetPeerId, "fallback-relay", {});
           this.attachRelay(targetPeerId);
         }
       }, this.p2pTimeoutMs);
@@ -226,6 +280,7 @@ export class PeerConnector {
       const error = err instanceof Error ? err : new Error(String(err));
       log("warn", this.opts.role, "WebRTC connect failed", { err: errorMessage(error) });
       if (this.mode === "auto" && this.signal.isRelayEnabled) {
+        this.signal.sendSignal(targetPeerId, "fallback-relay", {});
         this.attachRelay(targetPeerId);
         return;
       }
@@ -234,18 +289,31 @@ export class PeerConnector {
     });
   }
 
-  private attachRelay(targetPeerId: string): void {
+  private attachRelay(targetPeerId: string, initialMaxInSeq?: bigint): void {
     this.clearP2pTimer();
+    this.clearFallbackListeners();
     const adapter = new BlindRelayDataPlane({
       signal: this.signal,
       roomId: this.opts.roomId,
       role: this.opts.role,
       e2eeKey: this.keys.e2eeKey,
       targetPeerId,
+      initialMaxInSeq,
       callbacks: this.makeAdapterCallbacks("relay", targetPeerId),
     });
     this.session.attachAdapter(adapter);
     adapter.start();
+  }
+
+  private clearFallbackListeners(): void {
+    if (this.signalFallbackHandler) {
+      this.signal.off("signal", this.signalFallbackHandler);
+      this.signalFallbackHandler = null;
+    }
+    if (this.relayFallbackHandler) {
+      this.signal.off("relay", this.relayFallbackHandler);
+      this.relayFallbackHandler = null;
+    }
   }
 
   public sendMessage(utf8JsonRpc: string): boolean {
@@ -286,6 +354,7 @@ export class PeerConnector {
     if (this.closed) return;
     this.closed = true;
     this.clearTimers();
+    this.clearFallbackListeners();
     this.session.close(true, reason);
     this.signal.close();
   }

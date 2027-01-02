@@ -22,10 +22,13 @@ import {
   WireReassembler,
 } from "../../dist/index.js";
 import { DEFAULT_LIMITS, validateSignalUrl } from "../../dist/config.js";
+import { BlindRelayDataPlane } from "../../dist/dataplane/relay-engine.js";
+import { EventEmitter } from "node:events";
 import { generateIdeConfig } from "../../dist/ide-configs.js";
 import { isWireFrame } from "../../dist/protocol/wire.js";
 import { decodeRoomSecret } from "../../dist/security/pairing.js";
 import { redactSecrets } from "../../dist/security/redact.js";
+import { ReliableSessionChannel } from "../../dist/session/reliable-channel.js";
 
 describe("NDJSON O(n) Decoder", () => {
   it("handles split multibyte UTF-8, CRLF, and empty lines", () => {
@@ -359,5 +362,265 @@ describe("Policy, Dedup, URL Guards, Redaction, IDE Emitters", () => {
     assert.equal(codex.format, "toml");
     assert.ok(codex.snippet.includes("[mcp_servers.my-db]"));
     assert.ok(codex.snippet.includes('command = "cmd.exe"'));
+  });
+});
+
+describe("ReliableSessionChannel & BlindRelayDataPlane Resilience", () => {
+  function makeMockAdapter(localFp, remoteFp, sendFn = () => true) {
+    const sent = [];
+    const adapter = {
+      kind: "relay",
+      sent,
+      open: true,
+      isOpen() {
+        return this.open;
+      },
+      sendFrame(frame) {
+        if (!sendFn(frame, sent.length)) return false;
+        sent.push(frame);
+        return true;
+      },
+      getLocalFingerprint: () => localFp,
+      getRemoteFingerprint: () => remoteFp,
+      close() {
+        this.open = false;
+      },
+    };
+    return adapter;
+  }
+
+  function handshake(host, hostAdapter, client, clientAdapter) {
+    host.attachAdapter(hostAdapter);
+    client.attachAdapter(clientAdapter);
+    host.handleAdapterOpen();
+    client.handleAdapterOpen();
+    const hHello = hostAdapter.sent.shift();
+    const cHello = clientAdapter.sent.shift();
+    host.handleFrame(cHello);
+    client.handleFrame(hHello);
+    const hAck = hostAdapter.sent.shift();
+    const cAck = clientAdapter.sent.shift();
+    host.handleFrame(cAck);
+    client.handleFrame(hAck);
+  }
+
+  it("retries partial multi-chunk sends without stalling or duplicating chunks", async () => {
+    const keys = deriveRoomKeys("room_retry_12345", randomBytes(32));
+    let failOnce = true;
+    const hostAdapter = makeMockAdapter("relay-e2ee:h2c", "relay-e2ee:c2h", (frame) => {
+      if (frame.k === "da" && frame.n === 1 && failOnce) {
+        failOnce = false;
+        return false;
+      }
+      return true;
+    });
+    const clientAdapter = makeMockAdapter("relay-e2ee:c2h", "relay-e2ee:h2c");
+    const received = [];
+    const host = new ReliableSessionChannel({
+      roomId: "room_retry_12345",
+      role: "host",
+      bindMacKey: keys.bindMacKey,
+      callbacks: { onReady() {}, onMessage() {}, onFatalError(e) { throw e; }, onClose() {} },
+    });
+    const client = new ReliableSessionChannel({
+      roomId: "room_retry_12345",
+      role: "client",
+      bindMacKey: keys.bindMacKey,
+      callbacks: {
+        onReady() {},
+        onMessage(text) { received.push(text); },
+        onFatalError(e) { throw e; },
+        onClose() {},
+      },
+    });
+
+    handshake(host, hostAdapter, client, clientAdapter);
+    const big = JSON.stringify({ big: "z".repeat(40_000) });
+    assert.equal(host.sendMessage(big), true);
+    assert.equal(hostAdapter.sent.length, 1, "chunk 0 sent, chunk 1 deferred on backpressure");
+
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(hostAdapter.sent.length >= 3, "deferred chunks retried automatically");
+    const chunkIndices = hostAdapter.sent.filter((f) => f.k === "da").map((f) => f.n);
+    assert.deepEqual(chunkIndices, [0, 1, 2], "chunks sent once in exact order");
+    for (const f of hostAdapter.sent) client.handleFrame(f);
+    assert.deepEqual(received, [big]);
+    host.close(false);
+    client.close(false);
+  });
+
+  it("debounces resync (rs) frames on bursts of out-of-order messages", () => {
+    const keys = deriveRoomKeys("room_debounce_123", randomBytes(32));
+    const hostAdapter = makeMockAdapter("relay-e2ee:h2c", "relay-e2ee:c2h");
+    const clientAdapter = makeMockAdapter("relay-e2ee:c2h", "relay-e2ee:h2c");
+    const host = new ReliableSessionChannel({
+      roomId: "room_debounce_123",
+      role: "host",
+      bindMacKey: keys.bindMacKey,
+      callbacks: { onReady() {}, onMessage() {}, onFatalError(e) { throw e; }, onClose() {} },
+    });
+    const client = new ReliableSessionChannel({
+      roomId: "room_debounce_123",
+      role: "client",
+      bindMacKey: keys.bindMacKey,
+      callbacks: { onReady() {}, onMessage() {}, onFatalError(e) { throw e; }, onClose() {} },
+    });
+
+    handshake(host, hostAdapter, client, clientAdapter);
+    for (let seq = 2; seq <= 6; seq++) {
+      const [frame] = chunkJsonRpcMessage(`{"seq":${seq}}`, client.sessionEpoch, seq, 0);
+      host.handleFrame(frame);
+    }
+    const rsFrames = hostAdapter.sent.filter((f) => f.k === "rs");
+    assert.equal(rsFrames.length, 1, "burst of 5 out-of-order frames emits only 1 rs");
+    assert.equal(rsFrames[0].a, 0);
+    host.close(false);
+    client.close(false);
+  });
+
+  it("emits accurate close codes (4008 limit, 4002 protocol) instead of E2E_AUTH_FAILED", () => {
+    const keys = deriveRoomKeys("room_codes_12345", randomBytes(32));
+    const hostAdapter = makeMockAdapter("relay-e2ee:h2c", "relay-e2ee:c2h");
+    const clientAdapter = makeMockAdapter("relay-e2ee:c2h", "relay-e2ee:h2c");
+    const host = new ReliableSessionChannel({
+      roomId: "room_codes_12345",
+      role: "host",
+      bindMacKey: keys.bindMacKey,
+      limits: { ...DEFAULT_LIMITS, maxQueuedOutboundBytes: 64 },
+      callbacks: { onReady() {}, onMessage() {}, onFatalError() {}, onClose() {} },
+    });
+    const client = new ReliableSessionChannel({
+      roomId: "room_codes_12345",
+      role: "client",
+      bindMacKey: keys.bindMacKey,
+      callbacks: { onReady() {}, onMessage() {}, onFatalError() {}, onClose() {} },
+    });
+    handshake(host, hostAdapter, client, clientAdapter);
+    assert.equal(host.sendMessage(JSON.stringify({ x: "a".repeat(80) })), false);
+    const limitClose = hostAdapter.sent.find((f) => f.k === "cl");
+    assert.equal(limitClose.code, 4008);
+    assert.equal(limitClose.reason, "RESOURCE_LIMIT");
+
+    const host2 = new ReliableSessionChannel({
+      roomId: "room_codes_12345",
+      role: "host",
+      bindMacKey: keys.bindMacKey,
+      callbacks: { onReady() {}, onMessage() {}, onFatalError() {}, onClose() {} },
+    });
+    const client2 = new ReliableSessionChannel({
+      roomId: "room_codes_12345",
+      role: "client",
+      bindMacKey: keys.bindMacKey,
+      callbacks: { onReady() {}, onMessage() {}, onFatalError() {}, onClose() {} },
+    });
+    const ha2 = makeMockAdapter("relay-e2ee:h2c", "relay-e2ee:c2h");
+    const ca2 = makeMockAdapter("relay-e2ee:c2h", "relay-e2ee:h2c");
+    handshake(host2, ha2, client2, ca2);
+    const [badCrc] = chunkJsonRpcMessage('{"ok":true}', client2.sessionEpoch, 1, 0);
+    host2.handleFrame({ ...badCrc, c: "deadbeef" });
+    const protoClose = ha2.sent.find((f) => f.k === "cl");
+    assert.equal(protoClose.code, 4002);
+    assert.equal(protoClose.reason, "PROTOCOL_ERROR");
+  });
+
+  it("rotates peer sessionEpoch cleanly after graceful close and verified ea HMAC", () => {
+    const keys = deriveRoomKeys("room_rotate_1234", randomBytes(32));
+    const rotated = [];
+    const disconnected = [];
+    const received = [];
+    const host = new ReliableSessionChannel({
+      roomId: "room_rotate_1234",
+      role: "host",
+      bindMacKey: keys.bindMacKey,
+      callbacks: {
+        onReady() {},
+        onMessage(text, epoch) { received.push({ text, epoch }); },
+        onPeerEpochRotated(prev, next) { rotated.push({ prev, next }); },
+        onPeerDisconnected(reason) { disconnected.push(reason); },
+        onFatalError(e) { throw e; },
+        onClose() {},
+      },
+    });
+    const client1 = new ReliableSessionChannel({
+      roomId: "room_rotate_1234",
+      role: "client",
+      bindMacKey: keys.bindMacKey,
+      epoch: "epoch_one",
+      callbacks: { onReady() {}, onMessage() {}, onFatalError(e) { throw e; }, onClose() {} },
+    });
+    const ha1 = makeMockAdapter("relay-e2ee:h2c", "relay-e2ee:c2h");
+    const ca1 = makeMockAdapter("relay-e2ee:c2h", "relay-e2ee:h2c");
+    handshake(host, ha1, client1, ca1);
+    client1.sendMessage('{"from":"c1"}');
+    host.handleFrame(ca1.sent.shift());
+    assert.deepEqual(received, [{ text: '{"from":"c1"}', epoch: "epoch_one" }]);
+
+    // Graceful client close keeps host alive waiting for next session.
+    host.handleFrame({ v: 1, k: "cl", code: 1000, reason: "stdin_eof" });
+    assert.deepEqual(disconnected, ["stdin_eof"]);
+
+    // Second client connects with a new epoch.
+    const client2 = new ReliableSessionChannel({
+      roomId: "room_rotate_1234",
+      role: "client",
+      bindMacKey: keys.bindMacKey,
+      epoch: "epoch_two",
+      callbacks: { onReady() {}, onMessage() {}, onFatalError(e) { throw e; }, onClose() {} },
+    });
+    const ha2 = makeMockAdapter("relay-e2ee:h2c", "relay-e2ee:c2h");
+    const ca2 = makeMockAdapter("relay-e2ee:c2h", "relay-e2ee:h2c");
+    handshake(host, ha2, client2, ca2);
+    assert.deepEqual(rotated, [{ prev: "epoch_one", next: "epoch_two" }]);
+    client2.sendMessage('{"from":"c2"}');
+    host.handleFrame(ca2.sent.shift());
+    assert.deepEqual(received, [
+      { text: '{"from":"c1"}', epoch: "epoch_one" },
+      { text: '{"from":"c2"}', epoch: "epoch_two" },
+    ]);
+    host.close(false);
+    client2.close(false);
+  });
+
+  it("defers relay onOpen until welcome and uses strictly monotonic sequences across restarts", () => {
+    const keys = deriveRoomKeys("room_relay_seq_1", randomBytes(32));
+    const sig = new EventEmitter();
+    sig.isAuthenticated = false;
+    sig.isRelayEnabled = false;
+    const sent = [];
+    sig.sendRelay = (data) => {
+      sent.push(data);
+      return true;
+    };
+    let opens = 0;
+    const r1 = new BlindRelayDataPlane({
+      signal: sig,
+      roomId: "room_relay_seq_1",
+      role: "host",
+      e2eeKey: keys.e2eeKey,
+      targetPeerId: "c1",
+      callbacks: { onOpen: () => { opens++; }, onFrame() {}, onClose() {}, onError(e) { throw e; } },
+    });
+    r1.start();
+    assert.equal(opens, 0, "must not fire onOpen before signaling auth completes");
+    sig.isAuthenticated = true;
+    sig.isRelayEnabled = true;
+    sig.emit("welcome");
+    assert.equal(opens, 1, "fires onOpen once welcome arrives");
+    r1.sendFrame({ v: 1, k: "pg", ts: 1 });
+    const seq1 = decryptRelayFrame(keys.e2eeKey, "room_relay_seq_1", "h2c", sent[0]).seq;
+    r1.close();
+
+    const r2 = new BlindRelayDataPlane({
+      signal: sig,
+      roomId: "room_relay_seq_1",
+      role: "host",
+      e2eeKey: keys.e2eeKey,
+      targetPeerId: "c1",
+      callbacks: { onOpen() {}, onFrame() {}, onClose() {}, onError(e) { throw e; } },
+    });
+    r2.sendFrame({ v: 1, k: "pg", ts: 2 });
+    const seq2 = decryptRelayFrame(keys.e2eeKey, "room_relay_seq_1", "h2c", sent[1]).seq;
+    assert.ok(seq2 > seq1, `expected recreated adapter seq ${seq2} > ${seq1}`);
+    r2.close();
   });
 });

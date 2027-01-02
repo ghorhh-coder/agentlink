@@ -60,7 +60,7 @@
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@realsafe/sdk": "^0.2.1",
+    "@realsafe/sdk": "^0.3.0",
     "werift": "^0.29.4",
     "ws": "^8.23.4"
   },
